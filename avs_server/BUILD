@@ -105,6 +105,7 @@ rust_test(
         "@crates//:rcgen",
         "@crates//:x509-cert",
         "@crates//:x509-verify",
+        "@oak//oak_attestation_verification:test_util",
         "@oak//oak_attestation_verification_types",
         "@oak//oak_proto_rust",
         "@oak_crates_index//:anyhow",

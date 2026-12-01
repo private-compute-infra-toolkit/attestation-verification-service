@@ -322,6 +322,13 @@ oak_reference_values {
           }
           required_claims {
             claims {
+              type: "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/publisher.md"
+              annotations {
+                key: "publisher_id"
+                value: "paic-release-bot@google.com"
+              }
+            }
+            claims {
               type: "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/workload.md"
               annotations {
                 key: "workload_id"

@@ -21,6 +21,9 @@ publisher_domain: "google.com"
 publisher_role: "paic-release-bot"
 workload_name: "pa-eba5b05bf8"
 name: "pa-eba5b05bf8"
+# The workload MPM and the tech envelope each match their own layer-2 slot,
+# so enforce strict one-to-one layer-2 matching.
+enforce_strict_layer2: true
 operator_policy {
   rules {
     domain: "prod.google.com"
@@ -318,6 +321,13 @@ oak_reference_values {
             }
           }
           required_claims {
+            claims {
+              type: "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/publisher.md"
+              annotations {
+                key: "publisher_id"
+                value: "paic-release-bot@google.com"
+              }
+            }
             claims {
               type: "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/workload.md"
               annotations {

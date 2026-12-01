@@ -40,6 +40,10 @@ fn default_otlp_endpoint() -> String {
     "http://10.0.2.100:8080".to_string()
 }
 
+fn default_enable_cbt_intel_tdx() -> bool {
+    false
+}
+
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 pub struct AppConfig {
     #[serde(default = "default_use_self_signed_cert")]
@@ -56,6 +60,8 @@ pub struct AppConfig {
     // shadow mode has no effect on certificate issuance decisions (observability-only).
     #[serde(default = "default_layer2_shadow_enabled")]
     pub layer2_shadow_enabled: bool,
+    #[serde(default = "default_enable_cbt_intel_tdx")]
+    pub enable_cbt_intel_tdx: bool,
 }
 
 impl Default for AppConfig {
@@ -67,6 +73,7 @@ impl Default for AppConfig {
             enable_c2sp_tlog: default_enable_c2sp_tlog(),
             otlp_endpoint: default_otlp_endpoint(),
             layer2_shadow_enabled: default_layer2_shadow_enabled(),
+            enable_cbt_intel_tdx: default_enable_cbt_intel_tdx(),
         }
     }
 }
@@ -85,11 +92,13 @@ mod tests {
         assert!(!config.enable_c2sp_tlog);
         assert_eq!(config.otlp_endpoint, "http://10.0.2.100:8080");
         assert!(config.layer2_shadow_enabled);
+        assert!(!config.enable_cbt_intel_tdx);
+        assert!(!AppConfig::default().enable_cbt_intel_tdx);
     }
 
     #[test]
     fn test_custom_values_applied() {
-        let json_str = r#"{"use_self_signed_cert": true, "tca_endpoint": "http://example.com", "include_development_policy": false, "enable_c2sp_tlog": true, "otlp_endpoint": "http://custom:4317", "layer2_shadow_enabled": false}"#;
+        let json_str = r#"{"use_self_signed_cert": true, "tca_endpoint": "http://example.com", "include_development_policy": false, "enable_c2sp_tlog": true, "otlp_endpoint": "http://custom:4317", "layer2_shadow_enabled": false, "enable_cbt_intel_tdx": true}"#;
         let config: AppConfig = serde_json::from_str(json_str).unwrap();
         assert!(config.use_self_signed_cert);
         assert_eq!(config.tca_endpoint, "http://example.com");
@@ -97,6 +106,7 @@ mod tests {
         assert!(config.enable_c2sp_tlog);
         assert_eq!(config.otlp_endpoint, "http://custom:4317");
         assert!(!config.layer2_shadow_enabled);
+        assert!(config.enable_cbt_intel_tdx);
     }
 
     #[test]
@@ -108,5 +118,6 @@ mod tests {
         let config: AppConfig = serde_json::from_str(json_str).unwrap();
         assert!(!config.use_self_signed_cert);
         assert_eq!(config.tca_endpoint, "http://custom-tca:9000");
+        assert!(!config.enable_cbt_intel_tdx);
     }
 }

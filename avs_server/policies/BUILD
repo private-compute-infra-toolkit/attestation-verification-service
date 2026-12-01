@@ -36,6 +36,7 @@ policy_bundle(
         "//avs_server/policies/prober:policy_binarypb",
         "//avs_server/policies/prober_ez:policy_binarypb",
         "//avs_server/policies/development:policy_binarypb",
+        "//avs_server/policies/platform_release_test:policy_binarypb",
         "//avs_server/policies/pa-014c68966d:policy_binarypb",
         "//avs_server/policies/pa-014c68966d:policy_nonprod_binarypb",
         "//avs_server/policies/pa-2481dfc23b:policy_binarypb",

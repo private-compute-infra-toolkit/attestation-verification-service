@@ -58,6 +58,8 @@ pub struct PoliciesConfig {
     pub include_development_policy: bool,
     /// Enables verification of C2SP transparency log inclusion proofs.
     pub enable_c2sp_tlog: bool,
+    /// Enables Intel TDX attestation verification for CBT policies.
+    pub enable_cbt_intel_tdx: bool,
 }
 
 /// Returns the `Policy` associated with the given policy name.
@@ -310,5 +312,10 @@ mod tests {
         let result = get_policy("nonexistent_policy");
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().to_string(), "unrecognized policy name: nonexistent_policy");
+    }
+
+    #[test]
+    fn policies_config_defaults_disable_cbt_intel_tdx() {
+        assert!(!PoliciesConfig::default().enable_cbt_intel_tdx);
     }
 }

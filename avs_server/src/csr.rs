@@ -28,21 +28,22 @@ use oak_attestation_verification::{
     create_amd_verifier, create_insecure_verifier, create_intel_tdx_verifier, extract_evidence,
     results::{get_user_data_payload, get_validity, unique_signing_public_key},
     verifier::verify_user_data_certificate,
-    AmdSevSnpPolicy, AmdSevSnpTransparentDiceAttestationVerifier, FirmwarePolicy,
-    TransparentLayer1Policy, TransparentStage0Policy,
+    AmdSevSnpPolicy, AmdSevSnpTransparentDiceAttestationVerifier, FirmwarePolicy, IntelTdxPolicy,
+    IntelTdxTransparentDiceAttestationVerifier, TdxRootTransparentPolicy, TransparentLayer1Policy,
+    TransparentStage0Policy,
 };
-use oak_attestation_verification_types::verifier::AttestationVerifier;
+use oak_attestation_verification_types::{policy::EventPolicy, verifier::AttestationVerifier};
 use oak_proto_rust::oak::attestation::v1::{
-    attestation_results::Status, AmdSevReferenceValues, AttestationResults, BinaryReferenceValue,
-    CbLayer1TransparentReferenceValues, CbLayer2TransparentReferenceValues,
-    CbTransparentReferenceValues, Endorsements, Evidence, KernelLayerReferenceValues,
-    ReferenceValues, TLogVerificationResults, TeePlatform,
+    attestation_results::Status, AttestationResults, CbLayer1TransparentReferenceValues,
+    CbLayer2TransparentReferenceValues, CbTransparentReferenceValues, Endorsements, Evidence,
+    KernelLayerReferenceValues, ReferenceValues, TLogVerificationResults, TeePlatform,
 };
 use oak_time_std::clock::SystemTimeClock;
 use p256::ecdsa::VerifyingKey;
 
 // Three months (90 days) fallback validity.
 const FALLBACK_VALIDITY: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+const CBT_INTEL_TDX_DISABLED_ERR: &str = "Intel TDX CBT attestation verification is disabled";
 
 /// Identity fields derived from attestation verification, used to construct
 /// the role. The role may be a SPIFFE ID or a DNS name. The role should always
@@ -82,19 +83,43 @@ impl<'a> Layer2Options<'a> {
     }
 }
 
-/// Constructs an `AmdSevSnpTransparentDiceAttestationVerifier` from individual
-/// reference value components and Layer-2 policy options.
-fn create_transparent_verifier(
-    amd_sev_rvs: &AmdSevReferenceValues,
-    firmware_rvs: &BinaryReferenceValue,
-    kernel_layer_rvs: &KernelLayerReferenceValues,
+enum SupportedCbtPlatform {
+    AmdSevSnp,
+    IntelTdx,
+}
+
+enum CbtRootPolicy<'a> {
+    AmdSevSnp(AmdSevSnpPolicy, &'a oak_proto_rust::oak::attestation::v1::BinaryReferenceValue),
+    IntelTdx(IntelTdxPolicy, &'a oak_proto_rust::oak::attestation::v1::BinaryReferenceValue),
+}
+
+/// Extracts kernel, Layer-1, and Layer-2 reference values from a CBT policy.
+fn extract_cbt_layers(
+    cbt_ref_values: &CbTransparentReferenceValues,
+) -> anyhow::Result<(
+    &KernelLayerReferenceValues,
+    &CbLayer1TransparentReferenceValues,
+    &CbLayer2TransparentReferenceValues,
+)> {
+    let kernel_layer_rvs = cbt_ref_values
+        .kernel_layer
+        .as_ref()
+        .context("cbt reference values missing kernel_layer")?;
+    let layer1_rvs =
+        cbt_ref_values.layer1.as_ref().context("cbt reference values missing layer1")?;
+    let layer2_reference_values =
+        cbt_ref_values.layer2.as_ref().context("cbt reference values missing layer2")?;
+    Ok((kernel_layer_rvs, layer1_rvs, layer2_reference_values))
+}
+
+/// Builds ordered transparent event policies covering stage zero through
+/// Layer 2.
+fn create_transparent_event_policies(
+    layer0_policy: Box<dyn EventPolicy>,
     layer1_rvs: &CbLayer1TransparentReferenceValues,
     layer2_reference_values: &CbLayer2TransparentReferenceValues,
     layer2_options: Layer2Options<'_>,
-) -> AmdSevSnpTransparentDiceAttestationVerifier {
-    let platform_policy = AmdSevSnpPolicy::new(amd_sev_rvs);
-    let firmware_policy = FirmwarePolicy::new(firmware_rvs);
-    let stage0_policy = TransparentStage0Policy::new(kernel_layer_rvs);
+) -> Vec<Box<dyn EventPolicy>> {
     let layer1_policy = TransparentLayer1Policy::new(layer1_rvs);
     let layer2_policy = AvsLayer2Policy::new(
         layer2_reference_values,
@@ -105,46 +130,83 @@ fn create_transparent_verifier(
         layer2_options.shadow_context,
     );
 
-    AmdSevSnpTransparentDiceAttestationVerifier::new(
-        platform_policy,
-        Box::new(firmware_policy),
-        // Event policies are matched to transparent event log entries by
-        // index, so ordering must match: stage 0, layer 1, layer 2.
-        vec![Box::new(stage0_policy), Box::new(layer1_policy), Box::new(layer2_policy)],
-        Arc::new(SystemTimeClock),
-    )
+    // Event policies align positionally with transparent event log entries.
+    vec![layer0_policy, Box::new(layer1_policy), Box::new(layer2_policy)]
 }
 
-/// Extracts individual reference value components from
-/// `CbTransparentReferenceValues` and constructs an
-/// `AmdSevSnpTransparentDiceAttestationVerifier`.
+/// Constructs a transparent DICE verifier for the requested CBT TEE platform.
 fn create_cbt_verifier(
     cbt_ref_values: &CbTransparentReferenceValues,
+    platform: TeePlatform,
     layer2_options: Layer2Options<'_>,
-) -> anyhow::Result<AmdSevSnpTransparentDiceAttestationVerifier> {
+) -> anyhow::Result<Box<dyn AttestationVerifier>> {
+    let supported_platform = match platform {
+        TeePlatform::AmdSevSnp => SupportedCbtPlatform::AmdSevSnp,
+        TeePlatform::IntelTdx => SupportedCbtPlatform::IntelTdx,
+        other => anyhow::bail!("unsupported TEE platform for CBT: {:?}", other),
+    };
+
     let root_layer_rvs =
         cbt_ref_values.root_layer.as_ref().context("cbt reference values missing root_layer")?;
-    let amd_sev_rvs =
-        root_layer_rvs.amd_sev.as_ref().context("root_layer reference values missing amd_sev")?;
-    let firmware_rvs =
-        amd_sev_rvs.stage0.as_ref().context("amd_sev reference values missing stage0")?;
-    let kernel_layer_rvs = cbt_ref_values
-        .kernel_layer
-        .as_ref()
-        .context("cbt reference values missing kernel_layer")?;
-    let layer1_rvs =
-        cbt_ref_values.layer1.as_ref().context("cbt reference values missing layer1")?;
-    let layer2_reference_values =
-        cbt_ref_values.layer2.as_ref().context("cbt reference values missing layer2")?;
+    let root_policy = match supported_platform {
+        SupportedCbtPlatform::AmdSevSnp => {
+            let amd_sev_rvs = root_layer_rvs
+                .amd_sev
+                .as_ref()
+                .context("root_layer reference values missing amd_sev")?;
+            let firmware_rvs =
+                amd_sev_rvs.stage0.as_ref().context("amd_sev reference values missing stage0")?;
+            CbtRootPolicy::AmdSevSnp(AmdSevSnpPolicy::new(amd_sev_rvs), firmware_rvs)
+        }
+        SupportedCbtPlatform::IntelTdx => {
+            let intel_tdx_rvs = root_layer_rvs
+                .intel_tdx
+                .as_ref()
+                .context("root_layer reference values missing intel_tdx")?;
+            let firmware_rvs = intel_tdx_rvs
+                .stage0
+                .as_ref()
+                .filter(|s| s.r#type.is_some())
+                .context("intel_tdx reference values missing stage0")?;
+            anyhow::ensure!(
+                intel_tdx_rvs.tee_tcb_svn.as_ref().and_then(|s| s.r#type.as_ref()).is_some(),
+                "intel_tdx reference values missing tee_tcb_svn"
+            );
+            CbtRootPolicy::IntelTdx(IntelTdxPolicy::new(intel_tdx_rvs), firmware_rvs)
+        }
+    };
 
-    Ok(create_transparent_verifier(
-        amd_sev_rvs,
-        firmware_rvs,
-        kernel_layer_rvs,
+    let (kernel_layer_rvs, layer1_rvs, layer2_reference_values) =
+        extract_cbt_layers(cbt_ref_values)?;
+    let stage0_policy: Box<dyn EventPolicy> = match supported_platform {
+        SupportedCbtPlatform::AmdSevSnp => Box::new(TransparentStage0Policy::new(kernel_layer_rvs)),
+        SupportedCbtPlatform::IntelTdx => Box::new(TdxRootTransparentPolicy::new(kernel_layer_rvs)),
+    };
+    let event_policies = create_transparent_event_policies(
+        stage0_policy,
         layer1_rvs,
         layer2_reference_values,
         layer2_options,
-    ))
+    );
+
+    match root_policy {
+        CbtRootPolicy::AmdSevSnp(platform_policy, firmware_rvs) => {
+            Ok(Box::new(AmdSevSnpTransparentDiceAttestationVerifier::new(
+                platform_policy,
+                Box::new(FirmwarePolicy::new(firmware_rvs)),
+                event_policies,
+                Arc::new(SystemTimeClock),
+            )))
+        }
+        CbtRootPolicy::IntelTdx(platform_policy, firmware_rvs) => {
+            Ok(Box::new(IntelTdxTransparentDiceAttestationVerifier::new(
+                platform_policy,
+                Box::new(FirmwarePolicy::new(firmware_rvs)),
+                event_policies,
+                Arc::new(SystemTimeClock),
+            )))
+        }
+    }
 }
 
 /// Decorator around an Oak Containers platform `AttestationVerifier` that also
@@ -184,12 +246,17 @@ pub fn create_verifier(
     oak_ref_values: &ReferenceValues,
     tee_platform: Option<TeePlatform>,
     layer2_options: Layer2Options<'_>,
+    enable_cbt_intel_tdx: bool,
 ) -> anyhow::Result<Box<dyn AttestationVerifier>> {
     use oak_proto_rust::oak::attestation::v1::reference_values;
 
     match oak_ref_values.r#type.as_ref() {
         Some(reference_values::Type::Cbt(cbt_ref_values)) => {
-            Ok(Box::new(create_cbt_verifier(cbt_ref_values, layer2_options)?))
+            if matches!(tee_platform, Some(TeePlatform::IntelTdx)) {
+                anyhow::ensure!(enable_cbt_intel_tdx, CBT_INTEL_TDX_DISABLED_ERR);
+            }
+            let platform = tee_platform.context("missing TEE platform for CBT")?;
+            create_cbt_verifier(cbt_ref_values, platform, layer2_options)
         }
         Some(reference_values::Type::OakContainers(_)) => {
             let platform = tee_platform.context("missing TEE platform for Oak Containers")?;
@@ -361,6 +428,7 @@ pub(crate) fn validate_csr_request(
             operator_role: operator_info.role(),
             shadow_context: layer2_shadow_context.clone(),
         },
+        policies_config.enable_cbt_intel_tdx,
     )?;
     let attestation_results = verifier.verify(evidence, endorsements)?;
 
@@ -523,7 +591,13 @@ fn verify_csr_and_get_public_key(csr_der: &[u8]) -> anyhow::Result<KeyPair> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oak_proto_rust::oak::{attestation::v1::EventAttestationResults, Validity};
+    use oak_proto_rust::oak::{
+        attestation::v1::{
+            binary_reference_value, kernel_binary_reference_value, text_reference_value,
+            EventAttestationResults,
+        },
+        Validity,
+    };
     use prost_types::Timestamp;
 
     fn make_timestamp(seconds: i64) -> Timestamp {
@@ -795,15 +869,23 @@ mod tests {
     #[test]
     fn create_verifier_oak_containers_checks_tee_platform() {
         use oak_proto_rust::oak::attestation::v1::{
-            reference_values, ContainerLayerReferenceValues, InsecureReferenceValues,
+            reference_values, AmdSevReferenceValues, BinaryReferenceValue,
+            ContainerLayerReferenceValues, InsecureReferenceValues, IntelTdxReferenceValues,
             OakContainersReferenceValues, RootLayerReferenceValues, SystemLayerReferenceValues,
         };
 
         let oak_ref_values = ReferenceValues {
             r#type: Some(reference_values::Type::OakContainers(OakContainersReferenceValues {
                 root_layer: Some(RootLayerReferenceValues {
+                    amd_sev: Some(AmdSevReferenceValues {
+                        stage0: Some(BinaryReferenceValue::default()),
+                        ..Default::default()
+                    }),
+                    intel_tdx: Some(IntelTdxReferenceValues {
+                        stage0: Some(BinaryReferenceValue::default()),
+                        ..Default::default()
+                    }),
                     insecure: Some(InsecureReferenceValues::default()),
-                    ..Default::default()
                 }),
                 kernel_layer: Some(KernelLayerReferenceValues::default()),
                 system_layer: Some(SystemLayerReferenceValues::default()),
@@ -811,30 +893,106 @@ mod tests {
             })),
         };
 
-        let err = create_verifier(&oak_ref_values, None, Layer2Options::test_default())
+        for enable_cbt_intel_tdx in [false, true] {
+            let err = create_verifier(
+                &oak_ref_values,
+                None,
+                Layer2Options::test_default(),
+                enable_cbt_intel_tdx,
+            )
             .err()
             .expect("missing tee_platform");
-        assert!(err.to_string().contains("missing TEE platform for Oak Containers"));
-        assert!(create_verifier(
-            &oak_ref_values,
-            Some(TeePlatform::Unspecified),
-            Layer2Options::test_default()
-        )
-        .is_err());
-        assert!(create_verifier(
-            &oak_ref_values,
-            Some(TeePlatform::None),
-            Layer2Options::test_default()
-        )
-        .is_ok());
+            assert!(err.to_string().contains("missing TEE platform for Oak Containers"));
+            assert!(create_verifier(
+                &oak_ref_values,
+                Some(TeePlatform::Unspecified),
+                Layer2Options::test_default(),
+                enable_cbt_intel_tdx,
+            )
+            .is_err());
+            assert!(create_verifier(
+                &oak_ref_values,
+                Some(TeePlatform::None),
+                Layer2Options::test_default(),
+                enable_cbt_intel_tdx,
+            )
+            .is_ok());
+            assert!(create_verifier(
+                &oak_ref_values,
+                Some(TeePlatform::AmdSevSnp),
+                Layer2Options::test_default(),
+                enable_cbt_intel_tdx,
+            )
+            .is_ok());
+            assert!(create_verifier(
+                &oak_ref_values,
+                Some(TeePlatform::IntelTdx),
+                Layer2Options::test_default(),
+                enable_cbt_intel_tdx,
+            )
+            .is_ok());
+        }
+    }
+
+    fn skip_binary_rv() -> oak_proto_rust::oak::attestation::v1::BinaryReferenceValue {
+        use oak_proto_rust::oak::attestation::v1::{BinaryReferenceValue, SkipVerification};
+        BinaryReferenceValue {
+            r#type: Some(binary_reference_value::Type::Skip(SkipVerification::default())),
+        }
+    }
+
+    fn skip_tdx_svn_rv() -> oak_proto_rust::oak::attestation::v1::TdxTcbSvnReferenceValue {
+        use oak_proto_rust::oak::attestation::v1::{
+            tdx_tcb_svn_reference_value, SkipVerification, TdxTcbSvnReferenceValue,
+        };
+        TdxTcbSvnReferenceValue {
+            r#type: Some(tdx_tcb_svn_reference_value::Type::Skip(SkipVerification::default())),
+        }
+    }
+
+    fn skip_kernel_layer() -> KernelLayerReferenceValues {
+        use oak_proto_rust::oak::attestation::v1::{
+            KernelBinaryReferenceValue, SkipVerification, TextReferenceValue,
+        };
+        KernelLayerReferenceValues {
+            kernel: Some(KernelBinaryReferenceValue {
+                r#type: Some(
+                    kernel_binary_reference_value::Type::Skip(SkipVerification::default()),
+                ),
+            }),
+            kernel_cmd_line_text: Some(TextReferenceValue {
+                r#type: Some(text_reference_value::Type::Skip(SkipVerification::default())),
+            }),
+            init_ram_fs: Some(skip_binary_rv()),
+            memory_map: Some(skip_binary_rv()),
+            acpi: Some(skip_binary_rv()),
+        }
+    }
+
+    fn valid_tdx_cbt() -> CbTransparentReferenceValues {
+        use oak_proto_rust::oak::attestation::v1::{
+            IntelTdxReferenceValues, RootLayerReferenceValues,
+        };
+        CbTransparentReferenceValues {
+            root_layer: Some(RootLayerReferenceValues {
+                intel_tdx: Some(IntelTdxReferenceValues {
+                    stage0: Some(skip_binary_rv()),
+                    tee_tcb_svn: Some(skip_tdx_svn_rv()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            kernel_layer: Some(skip_kernel_layer()),
+            layer1: Some(CbLayer1TransparentReferenceValues::default()),
+            layer2: Some(CbLayer2TransparentReferenceValues::default()),
+        }
     }
 
     #[test]
-    fn create_verifier_cbt_success() {
+    fn create_verifier_cbt_checks_tee_platform() {
         use oak_proto_rust::oak::attestation::v1::{
-            reference_values, AmdSevReferenceValues, BinaryReferenceValue,
-            CbLayer1TransparentReferenceValues, CbLayer2TransparentReferenceValues,
-            CbTransparentReferenceValues, KernelLayerReferenceValues, RootLayerReferenceValues,
+            reference_values, AmdSevReferenceValues, BinaryReferenceValue, InsecureReferenceValues,
+            IntelTdxReferenceValues, RootLayerReferenceValues,
         };
 
         let cbt = CbTransparentReferenceValues {
@@ -843,32 +1001,129 @@ mod tests {
                     stage0: Some(BinaryReferenceValue::default()),
                     ..Default::default()
                 }),
-                ..Default::default()
+                intel_tdx: Some(IntelTdxReferenceValues {
+                    stage0: Some(skip_binary_rv()),
+                    tee_tcb_svn: Some(skip_tdx_svn_rv()),
+                    ..Default::default()
+                }),
+                insecure: Some(InsecureReferenceValues::default()),
             }),
-            kernel_layer: Some(KernelLayerReferenceValues::default()),
+            kernel_layer: Some(skip_kernel_layer()),
             layer1: Some(CbLayer1TransparentReferenceValues::default()),
             layer2: Some(CbLayer2TransparentReferenceValues::default()),
         };
         let oak_ref_values = ReferenceValues { r#type: Some(reference_values::Type::Cbt(cbt)) };
 
-        // Permissive mode without shadow candidate
-        let verifier = create_verifier(&oak_ref_values, None, Layer2Options::test_default());
-        assert!(verifier.is_ok());
+        for enable_cbt_intel_tdx in [false, true] {
+            let err = create_verifier(
+                &oak_ref_values,
+                None,
+                Layer2Options::test_default(),
+                enable_cbt_intel_tdx,
+            )
+            .err()
+            .expect("missing tee_platform");
+            assert!(err.to_string().contains("missing TEE platform for CBT"));
 
-        // Strict mode with shadow candidate
+            for unsupported in [TeePlatform::Unspecified, TeePlatform::None] {
+                let err = create_verifier(
+                    &oak_ref_values,
+                    Some(unsupported),
+                    Layer2Options::test_default(),
+                    enable_cbt_intel_tdx,
+                )
+                .err()
+                .expect("unsupported tee_platform should fail");
+                assert!(err.to_string().contains("unsupported TEE platform for CBT"));
+            }
+        }
+
         let shadow_candidate = CbLayer2TransparentReferenceValues::default();
-        let verifier_strict = create_verifier(
+        let strict_options = Layer2Options {
+            shadow_layer2: Some(&shadow_candidate),
+            enforce_strict_layer2: true,
+            policy_name: "test_policy",
+            operator_role: "test_role",
+            shadow_context: Layer2ShadowContext::default(),
+        };
+
+        // AMD SEV-SNP succeeds in both modes when TDX is disabled; Intel TDX
+        // fails closed even on empty CBT reference values.
+        assert!(create_verifier(
             &oak_ref_values,
-            None,
-            Layer2Options {
-                shadow_layer2: Some(&shadow_candidate),
-                enforce_strict_layer2: true,
-                policy_name: "test_policy",
-                operator_role: "test_role",
-                shadow_context: Layer2ShadowContext::default(),
-            },
+            Some(TeePlatform::AmdSevSnp),
+            Layer2Options::test_default(),
+            false,
+        )
+        .is_ok());
+        assert!(create_verifier(
+            &oak_ref_values,
+            Some(TeePlatform::AmdSevSnp),
+            strict_options.clone(),
+            false,
+        )
+        .is_ok());
+        let empty_cbt_rv = ReferenceValues {
+            r#type: Some(reference_values::Type::Cbt(CbTransparentReferenceValues::default())),
+        };
+        for rv in [&oak_ref_values, &empty_cbt_rv] {
+            let err = create_verifier(
+                rv,
+                Some(TeePlatform::IntelTdx),
+                Layer2Options::test_default(),
+                false,
+            )
+            .err()
+            .expect("Intel TDX must fail when CBT Intel TDX is disabled");
+            assert!(
+                err.to_string().contains(CBT_INTEL_TDX_DISABLED_ERR),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Permissive and strict modes succeed for both platforms when enabled.
+        for platform in [TeePlatform::AmdSevSnp, TeePlatform::IntelTdx] {
+            let verifier = create_verifier(
+                &oak_ref_values,
+                Some(platform),
+                Layer2Options::test_default(),
+                true,
+            );
+            assert!(verifier.is_ok(), "permissive verifier failed for {:?}", platform);
+
+            let verifier_strict =
+                create_verifier(&oak_ref_values, Some(platform), strict_options.clone(), true);
+            assert!(verifier_strict.is_ok(), "strict verifier failed for {:?}", platform);
+        }
+    }
+
+    #[test]
+    fn create_verifier_cbt_intel_tdx_invokes_tdx_verifier() {
+        use oak_proto_rust::oak::attestation::v1::{reference_values, RootLayerEvidence};
+
+        let oak_ref_values =
+            ReferenceValues { r#type: Some(reference_values::Type::Cbt(valid_tdx_cbt())) };
+
+        let verifier = create_verifier(
+            &oak_ref_values,
+            Some(TeePlatform::IntelTdx),
+            Layer2Options::test_default(),
+            true,
+        )
+        .expect("TDX CBT verifier construction should succeed");
+
+        let evidence = Evidence {
+            root_layer: Some(RootLayerEvidence {
+                platform: TeePlatform::IntelTdx.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = verifier.verify(&evidence, &Endorsements::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("empty root ECA public key"),
+            "unexpected TDX verification error: {err}"
         );
-        assert!(verifier_strict.is_ok());
     }
 
     #[test]
@@ -882,17 +1137,27 @@ mod tests {
         // Missing root_layer
         let mut cbt = CbTransparentReferenceValues::default();
         let ref_vals = ReferenceValues { r#type: Some(reference_values::Type::Cbt(cbt.clone())) };
-        let err = create_verifier(&ref_vals, None, Layer2Options::test_default())
-            .err()
-            .expect("expected error");
+        let err = create_verifier(
+            &ref_vals,
+            Some(TeePlatform::AmdSevSnp),
+            Layer2Options::test_default(),
+            false,
+        )
+        .err()
+        .expect("expected error");
         assert!(err.to_string().contains("cbt reference values missing root_layer"));
 
         // Missing amd_sev
         cbt.root_layer = Some(RootLayerReferenceValues::default());
         let ref_vals = ReferenceValues { r#type: Some(reference_values::Type::Cbt(cbt.clone())) };
-        let err = create_verifier(&ref_vals, None, Layer2Options::test_default())
-            .err()
-            .expect("expected error");
+        let err = create_verifier(
+            &ref_vals,
+            Some(TeePlatform::AmdSevSnp),
+            Layer2Options::test_default(),
+            false,
+        )
+        .err()
+        .expect("expected error");
         assert!(err.to_string().contains("root_layer reference values missing amd_sev"));
 
         // Missing stage0
@@ -901,9 +1166,14 @@ mod tests {
             ..Default::default()
         });
         let ref_vals = ReferenceValues { r#type: Some(reference_values::Type::Cbt(cbt.clone())) };
-        let err = create_verifier(&ref_vals, None, Layer2Options::test_default())
-            .err()
-            .expect("expected error");
+        let err = create_verifier(
+            &ref_vals,
+            Some(TeePlatform::AmdSevSnp),
+            Layer2Options::test_default(),
+            false,
+        )
+        .err()
+        .expect("expected error");
         assert!(err.to_string().contains("amd_sev reference values missing stage0"));
 
         // Missing kernel_layer
@@ -915,25 +1185,506 @@ mod tests {
             ..Default::default()
         });
         let ref_vals = ReferenceValues { r#type: Some(reference_values::Type::Cbt(cbt.clone())) };
-        let err = create_verifier(&ref_vals, None, Layer2Options::test_default())
-            .err()
-            .expect("expected error");
+        let err = create_verifier(
+            &ref_vals,
+            Some(TeePlatform::AmdSevSnp),
+            Layer2Options::test_default(),
+            false,
+        )
+        .err()
+        .expect("expected error");
         assert!(err.to_string().contains("cbt reference values missing kernel_layer"));
 
         // Missing layer1
         cbt.kernel_layer = Some(KernelLayerReferenceValues::default());
         let ref_vals = ReferenceValues { r#type: Some(reference_values::Type::Cbt(cbt.clone())) };
-        let err = create_verifier(&ref_vals, None, Layer2Options::test_default())
-            .err()
-            .expect("expected error");
+        let err = create_verifier(
+            &ref_vals,
+            Some(TeePlatform::AmdSevSnp),
+            Layer2Options::test_default(),
+            false,
+        )
+        .err()
+        .expect("expected error");
         assert!(err.to_string().contains("cbt reference values missing layer1"));
 
         // Missing layer2
         cbt.layer1 = Some(CbLayer1TransparentReferenceValues::default());
         let ref_vals = ReferenceValues { r#type: Some(reference_values::Type::Cbt(cbt.clone())) };
-        let err = create_verifier(&ref_vals, None, Layer2Options::test_default())
-            .err()
-            .expect("expected error");
+        let err = create_verifier(
+            &ref_vals,
+            Some(TeePlatform::AmdSevSnp),
+            Layer2Options::test_default(),
+            false,
+        )
+        .err()
+        .expect("expected error");
         assert!(err.to_string().contains("cbt reference values missing layer2"));
+    }
+
+    #[test]
+    fn create_verifier_cbt_intel_tdx_missing_fields_fail() {
+        use oak_proto_rust::oak::attestation::v1::{
+            reference_values, BinaryReferenceValue, IntelTdxReferenceValues,
+            RootLayerReferenceValues, TdxTcbSvnReferenceValue,
+        };
+
+        let make_rv = |v: &CbTransparentReferenceValues| ReferenceValues {
+            r#type: Some(reference_values::Type::Cbt(v.clone())),
+        };
+
+        let cases = [
+            (
+                CbTransparentReferenceValues { root_layer: None, ..valid_tdx_cbt() },
+                "cbt reference values missing root_layer",
+            ),
+            (
+                CbTransparentReferenceValues {
+                    root_layer: Some(RootLayerReferenceValues::default()),
+                    ..valid_tdx_cbt()
+                },
+                "root_layer reference values missing intel_tdx",
+            ),
+            (
+                CbTransparentReferenceValues {
+                    root_layer: Some(RootLayerReferenceValues {
+                        intel_tdx: Some(IntelTdxReferenceValues::default()),
+                        ..Default::default()
+                    }),
+                    ..valid_tdx_cbt()
+                },
+                "intel_tdx reference values missing stage0",
+            ),
+            (
+                CbTransparentReferenceValues {
+                    root_layer: Some(RootLayerReferenceValues {
+                        intel_tdx: Some(IntelTdxReferenceValues {
+                            stage0: Some(BinaryReferenceValue::default()),
+                            tee_tcb_svn: Some(skip_tdx_svn_rv()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..valid_tdx_cbt()
+                },
+                "intel_tdx reference values missing stage0",
+            ),
+            (
+                CbTransparentReferenceValues {
+                    root_layer: Some(RootLayerReferenceValues {
+                        intel_tdx: Some(IntelTdxReferenceValues {
+                            stage0: Some(skip_binary_rv()),
+                            tee_tcb_svn: None,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..valid_tdx_cbt()
+                },
+                "intel_tdx reference values missing tee_tcb_svn",
+            ),
+            (
+                CbTransparentReferenceValues {
+                    root_layer: Some(RootLayerReferenceValues {
+                        intel_tdx: Some(IntelTdxReferenceValues {
+                            stage0: Some(skip_binary_rv()),
+                            tee_tcb_svn: Some(TdxTcbSvnReferenceValue::default()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..valid_tdx_cbt()
+                },
+                "intel_tdx reference values missing tee_tcb_svn",
+            ),
+            (
+                CbTransparentReferenceValues { kernel_layer: None, ..valid_tdx_cbt() },
+                "cbt reference values missing kernel_layer",
+            ),
+            (
+                CbTransparentReferenceValues { layer1: None, ..valid_tdx_cbt() },
+                "cbt reference values missing layer1",
+            ),
+            (
+                CbTransparentReferenceValues { layer2: None, ..valid_tdx_cbt() },
+                "cbt reference values missing layer2",
+            ),
+        ];
+
+        for (cbt, expected_substr) in cases {
+            let err = create_verifier(
+                &make_rv(&cbt),
+                Some(TeePlatform::IntelTdx),
+                Layer2Options::test_default(),
+                true,
+            )
+            .err()
+            .unwrap_or_else(|| panic!("expected error containing {expected_substr:?}"));
+            assert!(
+                err.to_string().contains(expected_substr),
+                "expected {expected_substr:?} in {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_verifier_cbt_intel_tdx_defers_non_skip_kernel_check_to_oak() {
+        use oak_attestation_verification::EventLogVerifier;
+        use oak_proto_rust::oak::attestation::v1::{
+            reference_values, BinaryReferenceValue, Event, EventLog, KernelBinaryReferenceValue,
+            StringLiterals, TextReferenceValue,
+        };
+        use prost::Message;
+
+        let base_cbt = valid_tdx_cbt();
+        let non_skip_binary = || {
+            Some(BinaryReferenceValue {
+                r#type: Some(binary_reference_value::Type::Endorsement(Default::default())),
+            })
+        };
+        let layer1_rvs = CbLayer1TransparentReferenceValues::default();
+        let layer2_rvs = CbLayer2TransparentReferenceValues::default();
+        let evidence = Evidence {
+            event_log: Some(EventLog {
+                encoded_events: vec![
+                    Event {
+                        tag: "tdxRootTransparent".to_string(),
+                        event: Some(prost_types::Any {
+                            type_url: "type.googleapis.com/google.protobuf.Empty".to_string(),
+                            value: Vec::new(),
+                        }),
+                    }
+                    .encode_to_vec(),
+                    Event::default().encode_to_vec(),
+                    Event::default().encode_to_vec(),
+                ],
+            }),
+            ..Default::default()
+        };
+
+        let cases = [
+            (KernelLayerReferenceValues::default(), "kernel"),
+            (
+                KernelLayerReferenceValues {
+                    kernel: Some(KernelBinaryReferenceValue {
+                        r#type: Some(kernel_binary_reference_value::Type::Endorsement(
+                            Default::default(),
+                        )),
+                    }),
+                    ..skip_kernel_layer()
+                },
+                "kernel",
+            ),
+            (
+                KernelLayerReferenceValues { kernel_cmd_line_text: None, ..skip_kernel_layer() },
+                "kernel_cmd_line_text",
+            ),
+            (
+                KernelLayerReferenceValues {
+                    kernel_cmd_line_text: Some(TextReferenceValue {
+                        r#type: Some(text_reference_value::Type::StringLiterals(StringLiterals {
+                            value: vec!["console=ttyS0".to_string()],
+                        })),
+                    }),
+                    ..skip_kernel_layer()
+                },
+                "kernel_cmd_line_text",
+            ),
+            (
+                KernelLayerReferenceValues { init_ram_fs: None, ..skip_kernel_layer() },
+                "init_ram_fs",
+            ),
+            (
+                KernelLayerReferenceValues {
+                    init_ram_fs: non_skip_binary(),
+                    ..skip_kernel_layer()
+                },
+                "init_ram_fs",
+            ),
+            (KernelLayerReferenceValues { memory_map: None, ..skip_kernel_layer() }, "memory_map"),
+            (
+                KernelLayerReferenceValues { memory_map: non_skip_binary(), ..skip_kernel_layer() },
+                "memory_map",
+            ),
+            (KernelLayerReferenceValues { acpi: None, ..skip_kernel_layer() }, "acpi"),
+            (KernelLayerReferenceValues { acpi: non_skip_binary(), ..skip_kernel_layer() }, "acpi"),
+        ];
+
+        for (bad_kernel_layer, expected_field) in cases {
+            let rv = ReferenceValues {
+                r#type: Some(reference_values::Type::Cbt(CbTransparentReferenceValues {
+                    kernel_layer: Some(bad_kernel_layer.clone()),
+                    ..base_cbt.clone()
+                })),
+            };
+            assert!(
+                create_verifier(
+                    &rv,
+                    Some(TeePlatform::IntelTdx),
+                    Layer2Options::test_default(),
+                    true
+                )
+                .is_ok(),
+                "verifier construction should succeed without blocking non-skip {expected_field}"
+            );
+
+            let policies = create_transparent_event_policies(
+                Box::new(TdxRootTransparentPolicy::new(&bad_kernel_layer)),
+                &layer1_rvs,
+                &layer2_rvs,
+                Layer2Options::test_default(),
+            );
+            let err = EventLogVerifier::new(policies, Arc::new(SystemTimeClock))
+                .verify(&evidence, &Endorsements::default())
+                .expect_err("Oak must still reject non-skip kernel_layer during verification");
+            assert!(
+                format!("{err:#}").contains(&format!(
+                    "TDX root transparent policy requires SkipVerification for {expected_field}"
+                )),
+                "unexpected error for {expected_field}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_verifier_rejects_missing_reference_values_type() {
+        for (platform, enable_cbt_intel_tdx) in
+            [(TeePlatform::AmdSevSnp, false), (TeePlatform::IntelTdx, true)]
+        {
+            let err = create_verifier(
+                &ReferenceValues::default(),
+                Some(platform),
+                Layer2Options::test_default(),
+                enable_cbt_intel_tdx,
+            )
+            .err()
+            .expect("expected missing reference values type error");
+            assert!(
+                err.to_string()
+                    .contains("policy oak_reference_values must be either Cbt or OakContainers"),
+                "unexpected error for ({platform:?}, {enable_cbt_intel_tdx}): {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_transparent_event_policies_tdx_modes_and_failures() {
+        use crate::layer2_shadow::{ShadowMetrics, ShadowSettings};
+        use oak_attestation_verification::EventLogVerifier;
+        use oak_proto_rust::oak::{
+            attestation::v1::{
+                mpm_reference_value, BinaryReferenceValue, CbLayer1TransparentEvent,
+                CbLayer2TransparentEvent, Digests, Event, EventLog, MpmPackage, MpmReferenceValue,
+                MpmVersionIds,
+            },
+            RawDigest,
+        };
+        use prost::Message;
+
+        let encode_event = |tag: &str, type_url: &str, value: Vec<u8>| -> Vec<u8> {
+            Event {
+                tag: tag.to_string(),
+                event: Some(prost_types::Any { type_url: type_url.to_string(), value }),
+            }
+            .encode_to_vec()
+        };
+
+        let digest_rv = |digest: [u8; 32]| -> BinaryReferenceValue {
+            BinaryReferenceValue {
+                r#type: Some(binary_reference_value::Type::Digests(Digests {
+                    digests: vec![RawDigest { sha2_256: digest.to_vec(), ..Default::default() }],
+                })),
+            }
+        };
+
+        let version_rv = |version: &str| -> MpmReferenceValue {
+            MpmReferenceValue {
+                r#type: Some(mpm_reference_value::Type::Versions(MpmVersionIds {
+                    versions: vec![version.to_string()],
+                })),
+            }
+        };
+
+        let runtime_digest = [0x11u8; 32];
+        let userspace_digest = [0x22u8; 32];
+        let kernel_rvs = skip_kernel_layer();
+        let layer1_rvs = CbLayer1TransparentReferenceValues {
+            runtime_agent_binary: Some(digest_rv(runtime_digest)),
+            userspace: Some(digest_rv(userspace_digest)),
+            ..Default::default()
+        };
+        let layer2_rvs = CbLayer2TransparentReferenceValues {
+            binary_mpms: vec![version_rv("pkg_a/1.0"), version_rv("pkg_b/2.0")],
+            ..Default::default()
+        };
+        let shadow_candidate = CbLayer2TransparentReferenceValues {
+            binary_mpms: vec![version_rv("pkg_strict_only/3.0")],
+            ..Default::default()
+        };
+
+        let layer0_event = encode_event(
+            "tdxRootTransparent",
+            "type.googleapis.com/google.protobuf.Empty",
+            Vec::new(),
+        );
+        let encode_layer1 = |rt: &[u8], us: &[u8]| {
+            encode_event(
+                "",
+                "type.googleapis.com/oak.attestation.v1.CbLayer1TransparentEvent",
+                CbLayer1TransparentEvent {
+                    runtime_agent_binary_measurement: rt.to_vec(),
+                    userspace_measurement: us.to_vec(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            )
+        };
+        let encode_layer2 = |versions: &[&str]| {
+            encode_event(
+                "",
+                "type.googleapis.com/oak.attestation.v1.CbLayer2TransparentEvent",
+                CbLayer2TransparentEvent {
+                    packages: versions
+                        .iter()
+                        .map(|v| MpmPackage {
+                            mpm_version_id: (*v).to_string(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                }
+                .encode_to_vec(),
+            )
+        };
+
+        let layer1_event = encode_layer1(&runtime_digest, &userspace_digest);
+        let layer2_exact = encode_layer2(&["pkg_a/1.0", "pkg_b/2.0"]);
+        let layer2_duplicate = encode_layer2(&["pkg_a/1.0", "pkg_a/1.0"]);
+        let layer2_fewer = encode_layer2(&["pkg_a/1.0"]);
+        let layer2_unknown = encode_layer2(&["pkg_unknown/9.9", "pkg_b/2.0"]);
+
+        let verify_log = |events: Vec<Vec<u8>>, options: Layer2Options<'_>| {
+            let policies = create_transparent_event_policies(
+                Box::new(TdxRootTransparentPolicy::new(&kernel_rvs)),
+                &layer1_rvs,
+                &layer2_rvs,
+                options,
+            );
+            let verifier = EventLogVerifier::new(policies, Arc::new(SystemTimeClock));
+            let evidence = Evidence {
+                event_log: Some(EventLog { encoded_events: events }),
+                ..Default::default()
+            };
+            verifier.verify(&evidence, &Endorsements::default())
+        };
+
+        // Permissive mode accepts duplicate packages matching one slot.
+        let permissive_res = verify_log(
+            vec![layer0_event.clone(), layer1_event.clone(), layer2_duplicate.clone()],
+            Layer2Options::test_default(),
+        )
+        .expect("permissive event log verification should succeed");
+        assert_eq!(permissive_res.status, i32::from(Status::Success));
+        assert_eq!(permissive_res.event_attestation_results.len(), 3);
+
+        // Shadow mode with a failing strict candidate preserves the permissive
+        // pass.
+        let meter = opentelemetry::global::meter("test_csr_transparent_shadow");
+        let shadow_options = Layer2Options {
+            shadow_layer2: Some(&shadow_candidate),
+            enforce_strict_layer2: false,
+            policy_name: "test_policy",
+            operator_role: "test_role",
+            shadow_context: Layer2ShadowContext::new(
+                ShadowSettings { enabled: true },
+                Some(Arc::new(ShadowMetrics::new(&meter))),
+            ),
+        };
+        let shadow_res = verify_log(
+            vec![layer0_event.clone(), layer1_event.clone(), layer2_duplicate.clone()],
+            shadow_options,
+        )
+        .expect("shadow mode must not alter permissive outcome");
+        assert_eq!(shadow_res.status, i32::from(Status::Success));
+
+        // Strict mode accepts exact one-to-one packages and rejects slot
+        // sharing or omissions.
+        let strict_options = Layer2Options {
+            shadow_layer2: Some(&shadow_candidate),
+            enforce_strict_layer2: true,
+            policy_name: "test_policy",
+            operator_role: "test_role",
+            shadow_context: Layer2ShadowContext::default(),
+        };
+        let strict_ok = verify_log(
+            vec![layer0_event.clone(), layer1_event.clone(), layer2_exact.clone()],
+            strict_options.clone(),
+        )
+        .expect("strict mode should accept exact one-to-one packages");
+        assert_eq!(strict_ok.status, i32::from(Status::Success));
+
+        assert!(
+            verify_log(
+                vec![layer0_event.clone(), layer1_event.clone(), layer2_duplicate],
+                strict_options.clone(),
+            )
+            .is_err(),
+            "strict mode must reject duplicate packages sharing one slot"
+        );
+        assert!(
+            verify_log(
+                vec![layer0_event.clone(), layer1_event.clone(), layer2_fewer],
+                strict_options.clone(),
+            )
+            .is_err(),
+            "strict mode must reject fewer packages than slots"
+        );
+
+        // Order and length mismatches must fail positional event log
+        // verification.
+        assert!(
+            verify_log(
+                vec![layer1_event.clone(), layer0_event.clone(), layer2_exact.clone()],
+                strict_options.clone(),
+            )
+            .is_err(),
+            "swapped Layer 0 and Layer 1 events must fail"
+        );
+        assert!(
+            verify_log(
+                vec![layer0_event.clone(), layer2_exact.clone(), layer1_event.clone()],
+                strict_options.clone(),
+            )
+            .is_err(),
+            "swapped Layer 1 and Layer 2 events must fail"
+        );
+        assert!(
+            verify_log(vec![layer0_event.clone(), layer1_event.clone()], strict_options.clone())
+                .is_err(),
+            "truncated event log must fail"
+        );
+
+        // Layer 1 and Layer 2 measurement mismatches must fail.
+        let bad_runtime = encode_layer1(&[0x99u8; 32], &userspace_digest);
+        assert!(
+            verify_log(
+                vec![layer0_event.clone(), bad_runtime, layer2_exact.clone()],
+                strict_options.clone(),
+            )
+            .is_err(),
+            "mismatched Layer 1 runtime digest must fail"
+        );
+        let bad_userspace = encode_layer1(&runtime_digest, &[0x88u8; 32]);
+        assert!(
+            verify_log(
+                vec![layer0_event.clone(), bad_userspace, layer2_exact],
+                strict_options.clone(),
+            )
+            .is_err(),
+            "mismatched Layer 1 userspace digest must fail"
+        );
+        assert!(
+            verify_log(vec![layer0_event, layer1_event, layer2_unknown], strict_options).is_err(),
+            "unknown Layer 2 package must fail"
+        );
     }
 }

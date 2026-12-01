@@ -31,8 +31,10 @@ use avs_server_lib::policies;
 use avs_server_lib::server::AttestationVerificationService;
 use chrono::{Duration, Utc};
 use coset::{iana, CborSerializable, CoseSign1Builder, HeaderBuilder};
+use oak_attestation_verification_types::verifier::AttestationVerifier;
 use oak_proto_rust::oak::attestation::v1::{
     endorsements, AmdSevSnpEndorsement, Endorsements, Evidence, OakContainersEndorsements,
+    RootLayerEvidence, TeePlatform,
 };
 use oak_proto_rust::oak::Variant;
 use p256::ecdsa::{signature::Signer, SigningKey};
@@ -59,6 +61,11 @@ fn hint_selector(hint: PolicyHint) -> Option<certify_attestation_request::Select
 
 fn get_evidence() -> Evidence {
     Evidence::decode(include_bytes!("../testdata/redacted_evidence.binarypb").as_slice()).unwrap()
+}
+
+fn get_tdx_evidence() -> Evidence {
+    Evidence::decode(include_bytes!("../testdata/redacted_tdx_evidence.binarypb").as_slice())
+        .unwrap()
 }
 
 fn get_milan_vcek() -> Vec<u8> {
@@ -123,7 +130,7 @@ async fn create_test_server_with_options(
     policies_config: policies::PoliciesConfig,
     layer2_shadow_context: avs_server_lib::layer2_shadow::Layer2ShadowContext,
 ) -> anyhow::Result<TestServer> {
-    let sockaddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    let sockaddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let listener = TcpListener::bind(sockaddr).await?;
     let port = listener.local_addr()?.port();
     let shutdown_notify = Arc::new(Notify::new());
@@ -157,7 +164,7 @@ async fn create_test_server_with_options(
 
     // Initialize the certificate authority via gRPC.
     let mut client =
-        AttestationVerificationClient::connect(format!("http://localhost:{}", port)).await?;
+        AttestationVerificationClient::connect(format!("http://127.0.0.1:{}", port)).await?;
     client.generate_avs_signing_key(GenerateAvsSigningKeyRequest {}).await?;
 
     Ok(TestServer { server, port, shutdown_notify })
@@ -168,9 +175,45 @@ async fn call_certify_attestation(
     request: CertifyAttestationRequest,
 ) -> anyhow::Result<CertifyAttestationResponse> {
     let mut client =
-        AttestationVerificationClient::connect(format!("http://localhost:{}", port)).await?;
+        AttestationVerificationClient::connect(format!("http://127.0.0.1:{}", port)).await?;
     let response = client.certify_attestation(request).await?;
     Ok(response.into_inner())
+}
+
+async fn call_certify_attestation_stream(
+    port: u16,
+    request: CertifyAttestationRequest,
+) -> Result<CertifyAttestationResponse, tonic::Status> {
+    let mut client = AttestationVerificationClient::connect(format!("http://127.0.0.1:{}", port))
+        .await
+        .expect("failed to connect to test server");
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    tx.send(CertifyAttestationStreamRequest {
+        request: Some(certify_attestation_stream_request::Request::ChallengeRequest(
+            ChallengeRequest {},
+        )),
+    })
+    .await
+    .expect("failed to send challenge request");
+    let mut response_stream = client
+        .certify_attestation_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await?
+        .into_inner();
+    let challenge = response_stream.next().await.expect("missing challenge response")?;
+    assert!(matches!(
+        challenge.response,
+        Some(certify_attestation_stream_response::Response::ChallengeResponse(_))
+    ));
+    tx.send(CertifyAttestationStreamRequest {
+        request: Some(certify_attestation_stream_request::Request::CertifyRequest(request)),
+    })
+    .await
+    .expect("failed to send certify request");
+    let msg = response_stream.next().await.expect("missing certify response")?;
+    match msg.response {
+        Some(certify_attestation_stream_response::Response::CertifyResponse(r)) => Ok(r),
+        other => panic!("expected certify response, got {:?}", other),
+    }
 }
 
 fn generate_csr(subject: &str) -> anyhow::Result<(Vec<u8>, rcgen::KeyPair)> {
@@ -564,7 +607,8 @@ fn validate_cert_chain(
     }
 }
 
-// private signing key for: `../testdata/redacted_evidence.binarypb`.
+// Private signing key for redacted_evidence.binarypb and
+// redacted_tdx_evidence.binarypb.
 const SIGNING_PRIVATE_KEY_HEX: &str =
     "bef11204413b7987d5a04a6758bda66446a84bfb8d7b4de41d86d957ac8c6c91";
 
@@ -1035,7 +1079,7 @@ async fn test_generate_avs_signing_key_with_failing_tca_client() {
     let tca_client: Arc<dyn TcaClient> = std::sync::Arc::new(MockFailingTcaClient);
     let service = AttestationVerificationService::new(Some(tca_client));
 
-    let sockaddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    let sockaddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let listener = TcpListener::bind(sockaddr).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let shutdown_notify = Arc::new(Notify::new());
@@ -1052,7 +1096,7 @@ async fn test_generate_avs_signing_key_with_failing_tca_client() {
     });
 
     let mut client =
-        AttestationVerificationClient::connect(format!("http://localhost:{}", port)).await.unwrap();
+        AttestationVerificationClient::connect(format!("http://127.0.0.1:{}", port)).await.unwrap();
     let result = client.generate_avs_signing_key(GenerateAvsSigningKeyRequest {}).await;
     match result {
         Ok(_) => panic!("Expected error from generate_avs_signing_key"),
@@ -1075,7 +1119,7 @@ async fn test_extract_trust_domain_with_multiple_san_entries() {
         policies::PoliciesConfig { include_development_policy: true, ..Default::default() },
     );
 
-    let sockaddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    let sockaddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let listener = TcpListener::bind(sockaddr).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let shutdown_notify = Arc::new(Notify::new());
@@ -1094,7 +1138,7 @@ async fn test_extract_trust_domain_with_multiple_san_entries() {
     // CA initialization should succeed - it should find the SPIFFE URI
     // among the DNS SAN entries.
     let mut client =
-        AttestationVerificationClient::connect(format!("http://localhost:{}", port)).await.unwrap();
+        AttestationVerificationClient::connect(format!("http://127.0.0.1:{}", port)).await.unwrap();
     client.generate_avs_signing_key(GenerateAvsSigningKeyRequest {}).await.unwrap();
 
     // Verify the trust domain is correct by issuing a certificate.
@@ -1147,7 +1191,7 @@ async fn test_extract_trust_domain_with_multiple_san_entries() {
 async fn test_certify_attestation_before_generate_key() {
     let service = AttestationVerificationService::new(None);
 
-    let sockaddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    let sockaddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let listener = TcpListener::bind(sockaddr).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let shutdown_notify = Arc::new(Notify::new());
@@ -1164,7 +1208,7 @@ async fn test_certify_attestation_before_generate_key() {
     });
 
     let mut client =
-        AttestationVerificationClient::connect(format!("http://localhost:{}", port)).await.unwrap();
+        AttestationVerificationClient::connect(format!("http://127.0.0.1:{}", port)).await.unwrap();
 
     // Attempt certify_attestation without calling generate_avs_signing_key
     // first.
@@ -1194,7 +1238,7 @@ async fn test_certify_attestation_before_generate_key() {
 async fn test_certify_attestation_stream_before_generate_key() {
     let service = AttestationVerificationService::new(None);
 
-    let sockaddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    let sockaddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let listener = TcpListener::bind(sockaddr).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let shutdown_notify = Arc::new(Notify::new());
@@ -1211,7 +1255,7 @@ async fn test_certify_attestation_stream_before_generate_key() {
     });
 
     let mut client =
-        AttestationVerificationClient::connect(format!("http://localhost:{}", port)).await.unwrap();
+        AttestationVerificationClient::connect(format!("http://127.0.0.1:{}", port)).await.unwrap();
 
     let (tx, rx) = tokio::sync::mpsc::channel(2);
     tx.send(CertifyAttestationStreamRequest {
@@ -1269,7 +1313,7 @@ async fn test_certify_attestation_stream_nonce_mismatch() {
         let public_key_der = public_key_pem.contents();
 
         let mut client = AttestationVerificationClient::connect(format!(
-            "http://localhost:{}",
+            "http://127.0.0.1:{}",
             test_server.port
         ))
         .await
@@ -1367,7 +1411,7 @@ async fn test_certify_attestation_stream_success() {
         let public_key_der = public_key_pem.contents();
 
         let mut client = AttestationVerificationClient::connect(format!(
-            "http://localhost:{}",
+            "http://127.0.0.1:{}",
             test_server.port
         ))
         .await
@@ -1625,7 +1669,7 @@ async fn test_invalid_or_missing_operator_info_unary() {
             create_signed_user_data_certificate(public_key_der, SIGNING_PRIVATE_KEY_HEX);
 
         let mut client = AttestationVerificationClient::connect(format!(
-            "http://localhost:{}",
+            "http://127.0.0.1:{}",
             test_server.port
         ))
         .await
@@ -1691,7 +1735,7 @@ async fn test_invalid_or_missing_operator_info_stream() {
             let port = test_server.port;
             async move {
                 let mut client =
-                    AttestationVerificationClient::connect(format!("http://localhost:{}", port))
+                    AttestationVerificationClient::connect(format!("http://127.0.0.1:{}", port))
                         .await
                         .unwrap();
 
@@ -1930,4 +1974,637 @@ async fn test_valid_certify_attestation_with_shadow_enabled() {
 
     test_server.shutdown_notify.notify_waiters();
     test_server.server.await.unwrap();
+}
+
+fn authorized_operator_info(policy_name: &str) -> OperatorInfo {
+    let rule = policies::get_policy(policy_name)
+        .unwrap()
+        .operator_policy
+        .unwrap()
+        .rules
+        .into_iter()
+        .next()
+        .unwrap();
+    OperatorInfo { operator_domain: rule.domain, operator_role: rule.role }
+}
+
+fn assert_failed_precondition_status(status: &tonic::Status, expected_substr: &str, context: &str) {
+    assert_eq!(
+        status.code(),
+        tonic::Code::FailedPrecondition,
+        "unexpected status ({context}): {status:?}"
+    );
+    assert!(
+        status.message().contains(expected_substr),
+        "expected {:?} in status message ({context}): {:?}",
+        expected_substr,
+        status.message()
+    );
+}
+
+#[tokio::test]
+async fn test_intel_tdx_disabled_by_default_rejects_unary_and_stream() {
+    let test_server = create_test_server_with_config(
+        ServerMode::SelfSigning,
+        policies::PoliciesConfig { include_development_policy: true, ..Default::default() },
+    )
+    .await
+    .unwrap();
+
+    let (csr_der, csr_key_pair) = generate_csr("example.com").unwrap();
+    let public_key_pem = pem::parse(csr_key_pair.public_key_pem()).unwrap();
+    let public_key_der = public_key_pem.contents();
+
+    let tdx_evidence = Evidence {
+        root_layer: Some(RootLayerEvidence {
+            platform: TeePlatform::IntelTdx.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    // Unary and streaming RPCs reject Intel TDX under both TDX-enabled
+    // policies and policies without TDX reference values before inspecting
+    // policy fields.
+    for (policy_name, operator_info) in
+        [("development", test_dev_operator_info()), ("prober", authorized_operator_info("prober"))]
+    {
+        let req = CertifyAttestationRequest {
+            csr: csr_der.clone(),
+            evidence: Some(tdx_evidence.clone()),
+            endorsements: Some(Endorsements::default()),
+            operator_info: Some(operator_info),
+            selector: params_selector(policy_name, CertificateProfile::Unrestricted),
+        };
+        assert_unary_and_stream_failed_precondition(
+            test_server.port,
+            req,
+            "Intel TDX CBT attestation verification is disabled",
+            &format!("policy {policy_name}"),
+        )
+        .await;
+    }
+
+    // AMD SEV-SNP verification still succeeds when CBT Intel TDX is disabled.
+    let platform_endorsement = AmdSevSnpEndorsement { tee_certificate: get_milan_vcek() };
+    let endorsements = Endorsements {
+        platform: Some(platform_endorsement.into()),
+        initial: Some(Variant::default()),
+        ..Default::default()
+    };
+    let mut amd_evidence = get_evidence();
+    amd_evidence.signed_user_data_certificate =
+        create_signed_user_data_certificate(public_key_der, SIGNING_PRIVATE_KEY_HEX);
+    let amd_req = CertifyAttestationRequest {
+        csr: csr_der,
+        evidence: Some(amd_evidence),
+        endorsements: Some(endorsements),
+        operator_info: Some(test_dev_operator_info()),
+        selector: params_selector("development", CertificateProfile::Unrestricted),
+    };
+    let response = call_certify_attestation(test_server.port, amd_req).await.unwrap();
+    assert_eq!(response.certificate_chain.len(), 2);
+
+    test_server.shutdown_notify.notify_waiters();
+    test_server.server.await.unwrap();
+}
+
+async fn assert_unary_and_stream_failed_precondition(
+    port: u16,
+    req: CertifyAttestationRequest,
+    expected_substr: &str,
+    context: &str,
+) {
+    let Err(err) = call_certify_attestation(port, req.clone()).await else {
+        panic!("expected unary RPC to fail ({context})");
+    };
+    let status = err
+        .downcast_ref::<tonic::Status>()
+        .unwrap_or_else(|| panic!("expected tonic::Status error ({context}): {err:?}"));
+    assert_failed_precondition_status(status, expected_substr, &format!("{context}, unary"));
+
+    let Err(stream_status) = call_certify_attestation_stream(port, req).await else {
+        panic!("expected stream RPC to fail ({context})");
+    };
+    assert_failed_precondition_status(
+        &stream_status,
+        expected_substr,
+        &format!("{context}, stream"),
+    );
+}
+
+#[tokio::test]
+async fn test_intel_tdx_enabled_passes_feature_gate_unary_and_stream() {
+    let test_server = create_test_server_with_config(
+        ServerMode::SelfSigning,
+        policies::PoliciesConfig {
+            include_development_policy: true,
+            enable_cbt_intel_tdx: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let (csr_der, _) = generate_csr("example.com").unwrap();
+    let tdx_evidence = Evidence {
+        root_layer: Some(RootLayerEvidence {
+            platform: TeePlatform::IntelTdx.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let req = CertifyAttestationRequest {
+        csr: csr_der,
+        evidence: Some(tdx_evidence),
+        endorsements: Some(Endorsements {
+            platform: Some(Variant::default()),
+            initial: Some(Variant::default()),
+            ..Default::default()
+        }),
+        operator_info: Some(test_dev_operator_info()),
+        selector: params_selector("development", CertificateProfile::Unrestricted),
+    };
+
+    let err = call_certify_attestation(test_server.port, req.clone()).await.unwrap_err();
+    let status = err.downcast_ref::<tonic::Status>().expect("expected tonic::Status error");
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition, "unexpected status: {status:?}");
+    assert!(!status.message().contains("Intel TDX CBT attestation verification is disabled"));
+    assert!(
+        status.message().contains("empty root ECA public key"),
+        "unexpected unary error message: {}",
+        status.message()
+    );
+
+    let stream_status = call_certify_attestation_stream(test_server.port, req)
+        .await
+        .expect_err("expected stream RPC to reach downstream verifier");
+    assert_eq!(
+        stream_status.code(),
+        tonic::Code::FailedPrecondition,
+        "unexpected stream status: {stream_status:?}"
+    );
+    assert!(!stream_status
+        .message()
+        .contains("Intel TDX CBT attestation verification is disabled"));
+    assert!(
+        stream_status.message().contains("empty root ECA public key"),
+        "unexpected stream error message: {}",
+        stream_status.message()
+    );
+
+    test_server.shutdown_notify.notify_waiters();
+    test_server.server.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_certify_attestation_cbt_intel_tdx_routing_and_failures() {
+    let test_server = create_test_server_with_config(
+        ServerMode::SelfSigning,
+        policies::PoliciesConfig {
+            include_development_policy: true,
+            enable_cbt_intel_tdx: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let (csr_der, csr_key_pair) = generate_csr("example.com").unwrap();
+    let public_key_pem = pem::parse(csr_key_pair.public_key_pem()).unwrap();
+    let public_key_der = public_key_pem.contents();
+
+    let mut mismatched_evidence = get_evidence();
+    mismatched_evidence.signed_user_data_certificate =
+        create_signed_user_data_certificate(public_key_der, SIGNING_PRIVATE_KEY_HEX);
+    mismatched_evidence.root_layer.as_mut().unwrap().platform = TeePlatform::IntelTdx.into();
+
+    let tdx_oc_data = test_util::AttestationData::load_tdx_oc();
+    let tdx_oc_quote =
+        tdx_oc_data.evidence.root_layer.as_ref().unwrap().remote_attestation_report.clone();
+
+    // TDX CBT verification tolerates both omitted and populated platform
+    // endorsements across unary and streaming RPCs.
+    for platform in [None, Some(Variant::default())] {
+        let endorsements = Endorsements {
+            platform: platform.clone(),
+            initial: Some(Variant::default()),
+            ..Default::default()
+        };
+
+        // Empty root ECA public key on TDX routes into the CBT TDX verifier.
+        let request_empty_eca = CertifyAttestationRequest {
+            csr: csr_der.clone(),
+            evidence: Some(Evidence {
+                root_layer: Some(RootLayerEvidence {
+                    platform: TeePlatform::IntelTdx.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            endorsements: Some(endorsements.clone()),
+            operator_info: Some(test_dev_operator_info()),
+            selector: params_selector("development", CertificateProfile::Unrestricted),
+        };
+        assert_unary_and_stream_failed_precondition(
+            test_server.port,
+            request_empty_eca,
+            "empty root ECA public key",
+            &format!("empty root ECA key, platform={platform:?}"),
+        )
+        .await;
+
+        // Non-empty root ECA key with malformed TDX quote fails quote checks.
+        let request_bad_quote = CertifyAttestationRequest {
+            csr: csr_der.clone(),
+            evidence: Some(Evidence {
+                root_layer: Some(RootLayerEvidence {
+                    platform: TeePlatform::IntelTdx.into(),
+                    eca_public_key: vec![0x01; 32],
+                    remote_attestation_report: vec![0x02; 16],
+                }),
+                ..Default::default()
+            }),
+            endorsements: Some(endorsements.clone()),
+            operator_info: Some(test_dev_operator_info()),
+            selector: params_selector("development", CertificateProfile::Unrestricted),
+        };
+        assert_unary_and_stream_failed_precondition(
+            test_server.port,
+            request_bad_quote,
+            "verifying TDX quote validity",
+            &format!("malformed TDX quote, platform={platform:?}"),
+        )
+        .await;
+
+        // Cross-platform mismatch: AMD SEV-SNP evidence tagged as Intel TDX
+        // fails inside TDX quote verification.
+        let request_cross_platform = CertifyAttestationRequest {
+            csr: csr_der.clone(),
+            evidence: Some(mismatched_evidence.clone()),
+            endorsements: Some(endorsements.clone()),
+            operator_info: Some(test_dev_operator_info()),
+            selector: params_selector("development", CertificateProfile::Unrestricted),
+        };
+        assert_unary_and_stream_failed_precondition(
+            test_server.port,
+            request_cross_platform,
+            "verifying TDX quote validity",
+            &format!("cross-platform report, platform={platform:?}"),
+        )
+        .await;
+
+        // Real TDX quote from Oak testdata passes PCK chain and quote checks
+        // under CBT development policy before reaching root ECA key binding.
+        let request_real_quote = CertifyAttestationRequest {
+            csr: csr_der.clone(),
+            evidence: Some(Evidence {
+                root_layer: Some(RootLayerEvidence {
+                    platform: TeePlatform::IntelTdx.into(),
+                    eca_public_key: vec![0x01; 32],
+                    remote_attestation_report: tdx_oc_quote.clone(),
+                }),
+                ..Default::default()
+            }),
+            endorsements: Some(endorsements),
+            operator_info: Some(test_dev_operator_info()),
+            selector: params_selector("development", CertificateProfile::Unrestricted),
+        };
+        assert_unary_and_stream_failed_precondition(
+            test_server.port,
+            request_real_quote,
+            "the root ECA public key is not bound to the Intel TDX attestation quote",
+            &format!("real TDX quote, platform={platform:?}"),
+        )
+        .await;
+    }
+
+    // Real Oak Containers TDX evidence passes inner quote and event log
+    // verification via create_verifier before checking user data binding,
+    // regardless of enable_cbt_intel_tdx.
+    for enable_cbt_intel_tdx in [false, true] {
+        let oc_verifier = avs_server_lib::csr::create_verifier(
+            &tdx_oc_data.reference_values,
+            Some(TeePlatform::IntelTdx),
+            avs_server_lib::csr::Layer2Options {
+                shadow_layer2: None,
+                enforce_strict_layer2: false,
+                policy_name: "tdx_oc_test",
+                operator_role: "test_role",
+                shadow_context: avs_server_lib::layer2_shadow::Layer2ShadowContext::default(),
+            },
+            enable_cbt_intel_tdx,
+        )
+        .expect("Oak Containers TDX verifier construction should succeed");
+        let oc_err = oc_verifier
+            .verify(&tdx_oc_data.evidence, &tdx_oc_data.endorsements)
+            .expect_err("Oak Containers fixture omits signed_user_data_certificate");
+        assert!(
+            oc_err
+                .to_string()
+                .contains("missing signed_user_data_certificate in Oak Containers evidence"),
+            "unexpected Oak Containers TDX verification error \
+             (enable_cbt_intel_tdx={enable_cbt_intel_tdx}): {oc_err}"
+        );
+    }
+
+    let default_endorsements =
+        Endorsements { initial: Some(Variant::default()), ..Default::default() };
+
+    // Omitted root layer fails closed for CBT policies.
+    let request_missing_root = CertifyAttestationRequest {
+        csr: csr_der.clone(),
+        evidence: Some(Evidence { root_layer: None, ..Default::default() }),
+        endorsements: Some(default_endorsements.clone()),
+        operator_info: Some(test_dev_operator_info()),
+        selector: params_selector("development", CertificateProfile::Unrestricted),
+    };
+    assert_unary_and_stream_failed_precondition(
+        test_server.port,
+        request_missing_root,
+        "missing TEE platform for CBT",
+        "missing root_layer",
+    )
+    .await;
+
+    // Unsupported TEE platforms (including unknown raw enum values) fail
+    // closed for CBT policies.
+    for platform_code in [i32::from(TeePlatform::None), i32::from(TeePlatform::Unspecified), 99] {
+        let request = CertifyAttestationRequest {
+            csr: csr_der.clone(),
+            evidence: Some(Evidence {
+                root_layer: Some(RootLayerEvidence {
+                    platform: platform_code,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            endorsements: Some(default_endorsements.clone()),
+            operator_info: Some(test_dev_operator_info()),
+            selector: params_selector("development", CertificateProfile::Unrestricted),
+        };
+        assert_unary_and_stream_failed_precondition(
+            test_server.port,
+            request,
+            "unsupported TEE platform for CBT",
+            &format!("unsupported platform={platform_code}"),
+        )
+        .await;
+    }
+
+    // Policy without configured TDX firmware reference values rejects Intel TDX
+    // evidence.
+    let request_no_tdx_policy = CertifyAttestationRequest {
+        csr: csr_der,
+        evidence: Some(Evidence {
+            root_layer: Some(RootLayerEvidence {
+                platform: TeePlatform::IntelTdx.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        endorsements: Some(default_endorsements),
+        operator_info: Some(authorized_operator_info("prober")),
+        selector: params_selector("prober", CertificateProfile::Unrestricted),
+    };
+    assert_unary_and_stream_failed_precondition(
+        test_server.port,
+        request_no_tdx_policy,
+        "intel_tdx reference values missing stage0",
+        "prober missing TDX stage0",
+    )
+    .await;
+
+    test_server.shutdown_notify.notify_waiters();
+    test_server.server.await.unwrap();
+}
+
+#[allow(deprecated)]
+fn assert_dev_cert_response(
+    response: &CertifyAttestationResponse,
+    mode: &ServerMode,
+    csr_key_pair: &rcgen::KeyPair,
+    expected_eku: ExpectedEku,
+    is_tls: bool,
+) {
+    let (expected_chain_len, expected_trust_domain) = match mode {
+        ServerMode::SelfSigning => (2, "prod.google.com.avs.pcit.goog"),
+        ServerMode::TcaMock => (3, MOCK_TCA_TRUST_DOMAIN),
+    };
+    assert_eq!(
+        response.certificate_chain.len(),
+        expected_chain_len,
+        "Expected {} certificates in chain for {:?} mode",
+        expected_chain_len,
+        mode
+    );
+    let expected_san = if is_tls {
+        ExpectedSan::DnsName(format!("dev.prod.google.com.{}", expected_trust_domain))
+    } else {
+        ExpectedSan::SpiffeUri(format!(
+            "spiffe://{}/operator/prod.google.com/dev/publisher/untrusted.com/none/workload/unendorsed-development",
+            expected_trust_domain
+        ))
+    };
+    let expected_issuer = match mode {
+        ServerMode::SelfSigning => self_signing_issuer_name(),
+        ServerMode::TcaMock => mock_tca_issuer_name(),
+    };
+    validate_cert_chain(
+        &response.certificate_chain,
+        csr_key_pair,
+        &expected_san,
+        expected_eku,
+        &expected_issuer,
+    );
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn test_valid_certify_attestation_intel_tdx_cbt() {
+    static SUBJECT: &str = "example.com";
+    let (csr_der, csr_key_pair) = generate_csr(SUBJECT).unwrap();
+    let public_key_pem = pem::parse(csr_key_pair.public_key_pem()).unwrap();
+    let public_key_der = public_key_pem.contents();
+
+    let mut evidence = get_tdx_evidence();
+    evidence.signed_user_data_certificate =
+        create_signed_user_data_certificate(public_key_der, SIGNING_PRIVATE_KEY_HEX);
+
+    // Gate keeps valid CBT Intel TDX evidence rejected when the flag is off.
+    let gated_server = create_test_server_with_config(
+        ServerMode::SelfSigning,
+        policies::PoliciesConfig {
+            include_development_policy: true,
+            enable_cbt_intel_tdx: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let gated_request = CertifyAttestationRequest {
+        csr: csr_der.clone(),
+        evidence: Some(evidence.clone()),
+        endorsements: Some(Endorsements {
+            platform: Some(Variant::default()),
+            initial: Some(Variant::default()),
+            ..Default::default()
+        }),
+        operator_info: Some(test_dev_operator_info()),
+        selector: params_selector("development", CertificateProfile::Unrestricted),
+    };
+    assert_unary_and_stream_failed_precondition(
+        gated_server.port,
+        gated_request,
+        "Intel TDX CBT attestation verification is disabled",
+        "valid TDX evidence with flag disabled",
+    )
+    .await;
+    gated_server.shutdown_notify.notify_waiters();
+    gated_server.server.await.unwrap();
+
+    for mode in [ServerMode::SelfSigning, ServerMode::TcaMock] {
+        let test_server = create_test_server_with_config(
+            mode.clone(),
+            policies::PoliciesConfig {
+                include_development_policy: true,
+                enable_cbt_intel_tdx: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        for platform in [None, Some(Variant::default())] {
+            let endorsements = Endorsements {
+                platform: platform.clone(),
+                initial: Some(Variant::default()),
+                ..Default::default()
+            };
+            for (policy_name, profile, policy_hint, expected_eku, is_tls) in [
+                (
+                    "development",
+                    CertificateProfile::Unrestricted,
+                    PolicyHint::DevelopmentCbCertificate,
+                    ExpectedEku::None,
+                    false,
+                ),
+                (
+                    "development",
+                    CertificateProfile::Mtls,
+                    PolicyHint::DevelopmentMtlsCbCertificate,
+                    ExpectedEku::ServerAndClientAuth,
+                    false,
+                ),
+                (
+                    "development",
+                    CertificateProfile::Tls,
+                    PolicyHint::DevelopmentTlsCbCertificate,
+                    ExpectedEku::ServerAuth,
+                    true,
+                ),
+            ] {
+                for selector in [params_selector(policy_name, profile), hint_selector(policy_hint)]
+                {
+                    let request = CertifyAttestationRequest {
+                        csr: csr_der.clone(),
+                        evidence: Some(evidence.clone()),
+                        endorsements: Some(endorsements.clone()),
+                        operator_info: Some(test_dev_operator_info()),
+                        selector,
+                    };
+                    let response =
+                        call_certify_attestation(test_server.port, request).await.unwrap();
+                    assert_dev_cert_response(&response, &mode, &csr_key_pair, expected_eku, is_tls);
+                }
+            }
+        }
+
+        test_server.shutdown_notify.notify_waiters();
+        test_server.server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn test_certify_attestation_stream_intel_tdx_cbt_success() {
+    static SUBJECT: &str = "example.com";
+    let (csr_der, csr_key_pair) = generate_csr(SUBJECT).unwrap();
+    let public_key_pem = pem::parse(csr_key_pair.public_key_pem()).unwrap();
+    let public_key_der = public_key_pem.contents();
+
+    for mode in [ServerMode::SelfSigning, ServerMode::TcaMock] {
+        let test_server = create_test_server_with_config(
+            mode.clone(),
+            policies::PoliciesConfig {
+                include_development_policy: true,
+                enable_cbt_intel_tdx: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        for platform in [None, Some(Variant::default())] {
+            let endorsements = Endorsements {
+                platform: platform.clone(),
+                initial: Some(Variant::default()),
+                ..Default::default()
+            };
+
+            let mut client = AttestationVerificationClient::connect(format!(
+                "http://127.0.0.1:{}",
+                test_server.port
+            ))
+            .await
+            .unwrap();
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            tx.send(CertifyAttestationStreamRequest {
+                request: Some(certify_attestation_stream_request::Request::ChallengeRequest(
+                    ChallengeRequest {},
+                )),
+            })
+            .await
+            .unwrap();
+            let mut response_stream = client
+                .certify_attestation_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+                .await
+                .unwrap()
+                .into_inner();
+            let nonce = match response_stream.next().await.unwrap().unwrap().response {
+                Some(certify_attestation_stream_response::Response::ChallengeResponse(r)) => {
+                    r.nonce
+                }
+                other => panic!("Expected challenge response, got {other:?}"),
+            };
+
+            let bound_payload = construct_binding_payload(&nonce, public_key_der);
+            let mut evidence = get_tdx_evidence();
+            evidence.signed_user_data_certificate =
+                create_signed_user_data_certificate(&bound_payload, SIGNING_PRIVATE_KEY_HEX);
+
+            tx.send(CertifyAttestationStreamRequest {
+                request: Some(certify_attestation_stream_request::Request::CertifyRequest(
+                    CertifyAttestationRequest {
+                        csr: csr_der.clone(),
+                        evidence: Some(evidence),
+                        endorsements: Some(endorsements),
+                        operator_info: Some(test_dev_operator_info()),
+                        selector: params_selector("development", CertificateProfile::Unrestricted),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+
+            let result = match response_stream.next().await.unwrap().unwrap().response {
+                Some(certify_attestation_stream_response::Response::CertifyResponse(r)) => r,
+                other => panic!("Expected certify response, got {other:?}"),
+            };
+            assert_dev_cert_response(&result, &mode, &csr_key_pair, ExpectedEku::None, false);
+        }
+
+        test_server.shutdown_notify.notify_waiters();
+        test_server.server.await.unwrap();
+    }
 }

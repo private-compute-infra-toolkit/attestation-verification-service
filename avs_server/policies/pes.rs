@@ -23,8 +23,8 @@ use crate::certs::load_certificates;
 use oak_proto_rust::oak::attestation::v1::{
     binary_reference_value, kernel_binary_reference_value, mpm_reference_value, reference_values,
     BinaryReferenceValue, CbTransparentReferenceValues, KernelBinaryReferenceValue, KeyType,
-    MpmReferenceValue, OakContainersReferenceValues, PesReferenceValue, VerifyingKey,
-    VerifyingKeySet,
+    MpmReferenceValue, OakContainersReferenceValues, PesReferenceValue, RootLayerReferenceValues,
+    VerifyingKey, VerifyingKeySet,
 };
 
 /// Loads a single `VerifyingKeySet` from the certificates valid at `now`.
@@ -95,22 +95,30 @@ fn get_pes_from_mpm_reference_value(
     get_pes_from_single_mpm_reference_value(mpm.as_mut()?)
 }
 
+/// Collects mutable references to firmware PES fields from an optional root
+/// layer.
+fn get_pes_fields_from_root_layer(
+    root_layer: &mut Option<RootLayerReferenceValues>,
+) -> Vec<&mut PesReferenceValue> {
+    let mut pes_fields = Vec::new();
+    if let Some(r) = root_layer {
+        if let Some(ref mut a) = r.amd_sev {
+            pes_fields.extend(get_pes_from_binary_reference_value(&mut a.stage0));
+        }
+        if let Some(ref mut t) = r.intel_tdx {
+            pes_fields.extend(get_pes_from_binary_reference_value(&mut t.stage0));
+        }
+    }
+    pes_fields
+}
+
 /// Returns a list of mutable references to all present `pes` fields in the
 /// given `CbTransparentReferenceValues`.
 #[allow(deprecated)]
 fn get_pes_fields_from_cbt(
     cbt_reference_values: &mut CbTransparentReferenceValues,
 ) -> Vec<&mut PesReferenceValue> {
-    let mut pes_fields = Vec::new();
-
-    // root_layer -> amd_sev -> stage0
-    pes_fields.extend(
-        cbt_reference_values
-            .root_layer
-            .as_mut()
-            .and_then(|r| r.amd_sev.as_mut())
-            .and_then(|a| get_pes_from_binary_reference_value(&mut a.stage0)),
-    );
+    let mut pes_fields = get_pes_fields_from_root_layer(&mut cbt_reference_values.root_layer);
 
     // kernel_layer -> kernel & init_ram_fs
     if let Some(ref mut k) = cbt_reference_values.kernel_layer {
@@ -141,17 +149,7 @@ fn get_pes_fields_from_cbt(
 fn get_pes_fields_from_oak_containers(
     oc_reference_values: &mut OakContainersReferenceValues,
 ) -> Vec<&mut PesReferenceValue> {
-    let mut pes_fields = Vec::new();
-
-    // root_layer -> amd_sev.stage0 & intel_tdx.stage0
-    if let Some(ref mut r) = oc_reference_values.root_layer {
-        if let Some(ref mut a) = r.amd_sev {
-            pes_fields.extend(get_pes_from_binary_reference_value(&mut a.stage0));
-        }
-        if let Some(ref mut t) = r.intel_tdx {
-            pes_fields.extend(get_pes_from_binary_reference_value(&mut t.stage0));
-        }
-    }
+    let mut pes_fields = get_pes_fields_from_root_layer(&mut oc_reference_values.root_layer);
 
     // kernel_layer -> kernel & init_ram_fs
     if let Some(ref mut k) = oc_reference_values.kernel_layer {
@@ -305,17 +303,22 @@ mod tests {
         use oak_proto_rust::oak::attestation::v1::{
             AmdSevReferenceValues, CbLayer1TransparentReferenceValues,
             CbLayer2TransparentReferenceValues, CbTransparentReferenceValues,
-            KernelLayerReferenceValues, ReferenceValues, RootLayerReferenceValues,
+            IntelTdxReferenceValues, KernelLayerReferenceValues, ReferenceValues,
+            RootLayerReferenceValues,
         };
 
-        // 1. Construct a Policy where all 6 possible PES locations are
-        //    populated
+        // Populate all 9 CBT PES locations across the 4 layers, including two
+        // repeated layer-2 MPM entries, for 10 fields total.
         let mut policy = Policy {
             oak_reference_values: Some(ReferenceValues {
                 r#type: Some(reference_values::Type::Cbt(CbTransparentReferenceValues {
                     // Root Layer
                     root_layer: Some(RootLayerReferenceValues {
                         amd_sev: Some(AmdSevReferenceValues {
+                            stage0: Some(mock_binary_ref_value()),
+                            ..Default::default()
+                        }),
+                        intel_tdx: Some(IntelTdxReferenceValues {
                             stage0: Some(mock_binary_ref_value()),
                             ..Default::default()
                         }),
@@ -347,9 +350,11 @@ mod tests {
         // 2. Invoke get_pes_fields
         let fields = get_pes_fields(&mut policy);
 
-        // 3. Assert that all 9 fields across the 4 layers were successfully
-        //    extracted
-        assert_eq!(fields.len(), 9);
+        // Assert all 10 fields across the 4 layers were extracted: 2 in root
+        // layer (AMD SEV-SNP and Intel TDX stage zero), 2 in kernel layer, 3
+        // in layer 1, and 3 in layer 2 (deprecated single MPM plus 2 repeated
+        // MPM entries).
+        assert_eq!(fields.len(), 10);
     }
 
     #[test]
@@ -639,5 +644,210 @@ mod tests {
         for field in fields {
             assert_eq!(field.key_set.as_ref(), Some(&expected_key_set));
         }
+    }
+
+    fn skipped_binary_ref_value() -> BinaryReferenceValue {
+        use oak_proto_rust::oak::attestation::v1::SkipVerification;
+        BinaryReferenceValue {
+            r#type: Some(binary_reference_value::Type::Skip(SkipVerification {})),
+        }
+    }
+
+    fn expected_pes_binary_ref_value(key_set: VerifyingKeySet) -> BinaryReferenceValue {
+        use oak_proto_rust::oak::attestation::v1::{
+            EndorsementReferenceValue, TLogReferenceValues,
+        };
+        BinaryReferenceValue {
+            r#type: Some(binary_reference_value::Type::Endorsement(EndorsementReferenceValue {
+                tlog: Some(TLogReferenceValues {
+                    pes: Some(PesReferenceValue { key_set: Some(key_set), ..Default::default() }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn cbt_root_layer_policy(
+        amd_sev: Option<oak_proto_rust::oak::attestation::v1::AmdSevReferenceValues>,
+        intel_tdx: Option<oak_proto_rust::oak::attestation::v1::IntelTdxReferenceValues>,
+    ) -> Policy {
+        use oak_proto_rust::oak::attestation::v1::{
+            CbTransparentReferenceValues, ReferenceValues, RootLayerReferenceValues,
+        };
+        Policy {
+            oak_reference_values: Some(ReferenceValues {
+                r#type: Some(reference_values::Type::Cbt(CbTransparentReferenceValues {
+                    root_layer: Some(RootLayerReferenceValues {
+                        amd_sev,
+                        intel_tdx,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn valid_pes_test_inputs() -> (SystemTime, VerifyingKeySet) {
+        let (valid_now, _) =
+            crate::certs::tests::cert_validity(crate::certs::tests::ENDORSEMENT_PES_CERT_PEM);
+        let expected_key_set =
+            load_rsa_sha2_256_keyset(&[crate::certs::tests::CERTS_PEM.to_string()], valid_now)
+                .unwrap()
+                .unwrap();
+        (valid_now, expected_key_set)
+    }
+
+    #[test]
+    fn test_inject_pes_keys_cbt_amd_and_tdx_stage0() {
+        use oak_proto_rust::oak::attestation::v1::{
+            AmdSevReferenceValues, IntelTdxReferenceValues,
+        };
+
+        let (valid_now, expected_key_set) = valid_pes_test_inputs();
+        let mut policy = cbt_root_layer_policy(
+            Some(AmdSevReferenceValues {
+                stage0: Some(mock_binary_ref_value()),
+                ..Default::default()
+            }),
+            Some(IntelTdxReferenceValues {
+                stage0: Some(mock_binary_ref_value()),
+                ..Default::default()
+            }),
+        );
+
+        inject_pes_keys(&mut policy, valid_now).expect("failed to inject keys");
+
+        let expected = cbt_root_layer_policy(
+            Some(AmdSevReferenceValues {
+                stage0: Some(expected_pes_binary_ref_value(expected_key_set.clone())),
+                ..Default::default()
+            }),
+            Some(IntelTdxReferenceValues {
+                stage0: Some(expected_pes_binary_ref_value(expected_key_set)),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(policy, expected);
+    }
+
+    #[test]
+    fn test_inject_pes_keys_cbt_tdx_stage0_amd_omitted() {
+        use oak_proto_rust::oak::attestation::v1::IntelTdxReferenceValues;
+
+        let (valid_now, expected_key_set) = valid_pes_test_inputs();
+        let mut policy = cbt_root_layer_policy(
+            None,
+            Some(IntelTdxReferenceValues {
+                stage0: Some(mock_binary_ref_value()),
+                ..Default::default()
+            }),
+        );
+
+        inject_pes_keys(&mut policy, valid_now).expect("failed to inject keys");
+
+        let expected = cbt_root_layer_policy(
+            None,
+            Some(IntelTdxReferenceValues {
+                stage0: Some(expected_pes_binary_ref_value(expected_key_set)),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(policy, expected);
+    }
+
+    #[test]
+    fn test_inject_pes_keys_cbt_tdx_stage0_amd_skipped() {
+        use oak_proto_rust::oak::attestation::v1::{
+            AmdSevReferenceValues, IntelTdxReferenceValues,
+        };
+
+        let (valid_now, expected_key_set) = valid_pes_test_inputs();
+        let mut policy = cbt_root_layer_policy(
+            Some(AmdSevReferenceValues {
+                stage0: Some(skipped_binary_ref_value()),
+                ..Default::default()
+            }),
+            Some(IntelTdxReferenceValues {
+                stage0: Some(mock_binary_ref_value()),
+                ..Default::default()
+            }),
+        );
+
+        inject_pes_keys(&mut policy, valid_now).expect("failed to inject keys");
+
+        let expected = cbt_root_layer_policy(
+            Some(AmdSevReferenceValues {
+                stage0: Some(skipped_binary_ref_value()),
+                ..Default::default()
+            }),
+            Some(IntelTdxReferenceValues {
+                stage0: Some(expected_pes_binary_ref_value(expected_key_set)),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(policy, expected);
+    }
+
+    #[test]
+    fn test_inject_pes_keys_cbt_amd_stage0_tdx_default() {
+        use oak_proto_rust::oak::attestation::v1::{
+            AmdSevReferenceValues, IntelTdxReferenceValues,
+        };
+
+        let (valid_now, expected_key_set) = valid_pes_test_inputs();
+        let mut policy = cbt_root_layer_policy(
+            Some(AmdSevReferenceValues {
+                stage0: Some(mock_binary_ref_value()),
+                ..Default::default()
+            }),
+            Some(IntelTdxReferenceValues::default()),
+        );
+
+        inject_pes_keys(&mut policy, valid_now).expect("failed to inject keys");
+
+        let expected = cbt_root_layer_policy(
+            Some(AmdSevReferenceValues {
+                stage0: Some(expected_pes_binary_ref_value(expected_key_set)),
+                ..Default::default()
+            }),
+            Some(IntelTdxReferenceValues::default()),
+        );
+        assert_eq!(policy, expected);
+    }
+
+    #[test]
+    fn test_inject_pes_keys_cbt_amd_stage0_tdx_skipped() {
+        use oak_proto_rust::oak::attestation::v1::{
+            AmdSevReferenceValues, IntelTdxReferenceValues,
+        };
+
+        let (valid_now, expected_key_set) = valid_pes_test_inputs();
+        let mut policy = cbt_root_layer_policy(
+            Some(AmdSevReferenceValues {
+                stage0: Some(mock_binary_ref_value()),
+                ..Default::default()
+            }),
+            Some(IntelTdxReferenceValues {
+                stage0: Some(skipped_binary_ref_value()),
+                ..Default::default()
+            }),
+        );
+
+        inject_pes_keys(&mut policy, valid_now).expect("failed to inject keys");
+
+        let expected = cbt_root_layer_policy(
+            Some(AmdSevReferenceValues {
+                stage0: Some(expected_pes_binary_ref_value(expected_key_set)),
+                ..Default::default()
+            }),
+            Some(IntelTdxReferenceValues {
+                stage0: Some(skipped_binary_ref_value()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(policy, expected);
     }
 }

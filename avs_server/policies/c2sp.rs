@@ -18,6 +18,7 @@ use oak_proto_rust::oak::attestation::v1::{
     binary_reference_value, kernel_binary_reference_value, mpm_reference_value, reference_values,
     BinaryReferenceValue, C2sptLogProofReferenceValue, CbTransparentReferenceValues,
     KernelBinaryReferenceValue, MpmReferenceValue, OakContainersReferenceValues,
+    RootLayerReferenceValues,
 };
 
 /// The embedded C2SP tlog-policy file.
@@ -67,22 +68,30 @@ fn get_c2sp_from_mpm_reference_value(
     get_c2sp_from_single_mpm_reference_value(mpm.as_mut()?)
 }
 
+/// Collects mutable references to firmware C2SP policy fields from an optional
+/// root layer.
+fn get_c2sp_fields_from_root_layer(
+    root_layer: &mut Option<RootLayerReferenceValues>,
+) -> Vec<&mut C2sptLogProofReferenceValue> {
+    let mut c2sp_fields = Vec::new();
+    if let Some(r) = root_layer {
+        if let Some(ref mut a) = r.amd_sev {
+            c2sp_fields.extend(get_c2sp_from_binary_reference_value(&mut a.stage0));
+        }
+        if let Some(ref mut t) = r.intel_tdx {
+            c2sp_fields.extend(get_c2sp_from_binary_reference_value(&mut t.stage0));
+        }
+    }
+    c2sp_fields
+}
+
 /// Returns a list of mutable references to all present `c2sp` fields in the
 /// given `CbTransparentReferenceValues`.
 #[allow(deprecated)]
 fn get_c2sp_fields_from_cbt(
     cbt_reference_values: &mut CbTransparentReferenceValues,
 ) -> Vec<&mut C2sptLogProofReferenceValue> {
-    let mut c2sp_fields = Vec::new();
-
-    // root_layer -> amd_sev -> stage0
-    c2sp_fields.extend(
-        cbt_reference_values
-            .root_layer
-            .as_mut()
-            .and_then(|r| r.amd_sev.as_mut())
-            .and_then(|a| get_c2sp_from_binary_reference_value(&mut a.stage0)),
-    );
+    let mut c2sp_fields = get_c2sp_fields_from_root_layer(&mut cbt_reference_values.root_layer);
 
     // kernel_layer -> kernel & init_ram_fs
     if let Some(ref mut k) = cbt_reference_values.kernel_layer {
@@ -112,17 +121,7 @@ fn get_c2sp_fields_from_cbt(
 fn get_c2sp_fields_from_oak_containers(
     oc_reference_values: &mut OakContainersReferenceValues,
 ) -> Vec<&mut C2sptLogProofReferenceValue> {
-    let mut c2sp_fields = Vec::new();
-
-    // root_layer -> amd_sev.stage0 & intel_tdx.stage0
-    if let Some(ref mut r) = oc_reference_values.root_layer {
-        if let Some(ref mut a) = r.amd_sev {
-            c2sp_fields.extend(get_c2sp_from_binary_reference_value(&mut a.stage0));
-        }
-        if let Some(ref mut t) = r.intel_tdx {
-            c2sp_fields.extend(get_c2sp_from_binary_reference_value(&mut t.stage0));
-        }
-    }
+    let mut c2sp_fields = get_c2sp_fields_from_root_layer(&mut oc_reference_values.root_layer);
 
     // kernel_layer -> kernel & init_ram_fs
     if let Some(ref mut k) = oc_reference_values.kernel_layer {
@@ -249,17 +248,22 @@ mod tests {
         use oak_proto_rust::oak::attestation::v1::{
             AmdSevReferenceValues, CbLayer1TransparentReferenceValues,
             CbLayer2TransparentReferenceValues, CbTransparentReferenceValues,
-            KernelLayerReferenceValues, ReferenceValues, RootLayerReferenceValues,
+            IntelTdxReferenceValues, KernelLayerReferenceValues, ReferenceValues,
+            RootLayerReferenceValues,
         };
 
-        // 1. Construct a Policy where all 6 possible C2SP locations are
-        //    populated
+        // Populate all 8 CBT C2SP locations across the 4 layers, including two
+        // repeated layer-2 MPM entries, for 9 fields total.
         let mut policy = Policy {
             oak_reference_values: Some(ReferenceValues {
                 r#type: Some(reference_values::Type::Cbt(CbTransparentReferenceValues {
                     // Root Layer
                     root_layer: Some(RootLayerReferenceValues {
                         amd_sev: Some(AmdSevReferenceValues {
+                            stage0: Some(mock_binary_ref_value()),
+                            ..Default::default()
+                        }),
+                        intel_tdx: Some(IntelTdxReferenceValues {
                             stage0: Some(mock_binary_ref_value()),
                             ..Default::default()
                         }),
@@ -291,10 +295,11 @@ mod tests {
         // 2. Invoke get_c2sp_fields
         let fields = get_c2sp_fields(&mut policy);
 
-        // 3. Assert all 8 fields across the 4 layers were extracted: 1 (stage0)
-        //    + 2 (kernel, init_ram_fs) + 2 (runtime_agent_binary, userspace)
-        //    + 1 (binary_mpm) + 2 (binary_mpms) = 8
-        assert_eq!(fields.len(), 8);
+        // Assert all 9 fields across the 4 layers were extracted: 2 in root
+        // layer (AMD SEV-SNP and Intel TDX stage zero), 2 in kernel layer, 2
+        // in layer 1, and 3 in layer 2 (deprecated single MPM plus 2 repeated
+        // MPM entries).
+        assert_eq!(fields.len(), 9);
     }
 
     #[test]
@@ -515,5 +520,195 @@ mod tests {
         for field in fields {
             assert_eq!(field.policy, TEST_C2SP_POLICY);
         }
+    }
+
+    fn skipped_binary_ref_value() -> BinaryReferenceValue {
+        use oak_proto_rust::oak::attestation::v1::SkipVerification;
+        BinaryReferenceValue {
+            r#type: Some(binary_reference_value::Type::Skip(SkipVerification {})),
+        }
+    }
+
+    fn expected_c2sp_binary_ref_value(policy: &str) -> BinaryReferenceValue {
+        use oak_proto_rust::oak::attestation::v1::{
+            EndorsementReferenceValue, TLogReferenceValues,
+        };
+        BinaryReferenceValue {
+            r#type: Some(binary_reference_value::Type::Endorsement(EndorsementReferenceValue {
+                tlog: Some(TLogReferenceValues {
+                    c2sp: Some(C2sptLogProofReferenceValue { policy: policy.to_string() }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn cbt_root_layer_policy(
+        amd_sev: Option<oak_proto_rust::oak::attestation::v1::AmdSevReferenceValues>,
+        intel_tdx: Option<oak_proto_rust::oak::attestation::v1::IntelTdxReferenceValues>,
+    ) -> Policy {
+        use oak_proto_rust::oak::attestation::v1::{
+            CbTransparentReferenceValues, ReferenceValues, RootLayerReferenceValues,
+        };
+        Policy {
+            oak_reference_values: Some(ReferenceValues {
+                r#type: Some(reference_values::Type::Cbt(CbTransparentReferenceValues {
+                    root_layer: Some(RootLayerReferenceValues {
+                        amd_sev,
+                        intel_tdx,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_inject_c2sp_policy_cbt_amd_and_tdx_stage0() {
+        use oak_proto_rust::oak::attestation::v1::{
+            AmdSevReferenceValues, IntelTdxReferenceValues,
+        };
+
+        let mut policy = cbt_root_layer_policy(
+            Some(AmdSevReferenceValues {
+                stage0: Some(mock_binary_ref_value()),
+                ..Default::default()
+            }),
+            Some(IntelTdxReferenceValues {
+                stage0: Some(mock_binary_ref_value()),
+                ..Default::default()
+            }),
+        );
+
+        inject_c2sp_policy(&mut policy, TEST_C2SP_POLICY).expect("failed to inject c2sp policy");
+
+        let expected = cbt_root_layer_policy(
+            Some(AmdSevReferenceValues {
+                stage0: Some(expected_c2sp_binary_ref_value(TEST_C2SP_POLICY)),
+                ..Default::default()
+            }),
+            Some(IntelTdxReferenceValues {
+                stage0: Some(expected_c2sp_binary_ref_value(TEST_C2SP_POLICY)),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(policy, expected);
+    }
+
+    #[test]
+    fn test_inject_c2sp_policy_cbt_tdx_stage0_amd_omitted() {
+        use oak_proto_rust::oak::attestation::v1::IntelTdxReferenceValues;
+
+        let mut policy = cbt_root_layer_policy(
+            None,
+            Some(IntelTdxReferenceValues {
+                stage0: Some(mock_binary_ref_value()),
+                ..Default::default()
+            }),
+        );
+
+        inject_c2sp_policy(&mut policy, TEST_C2SP_POLICY).expect("failed to inject c2sp policy");
+
+        let expected = cbt_root_layer_policy(
+            None,
+            Some(IntelTdxReferenceValues {
+                stage0: Some(expected_c2sp_binary_ref_value(TEST_C2SP_POLICY)),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(policy, expected);
+    }
+
+    #[test]
+    fn test_inject_c2sp_policy_cbt_tdx_stage0_amd_skipped() {
+        use oak_proto_rust::oak::attestation::v1::{
+            AmdSevReferenceValues, IntelTdxReferenceValues,
+        };
+
+        let mut policy = cbt_root_layer_policy(
+            Some(AmdSevReferenceValues {
+                stage0: Some(skipped_binary_ref_value()),
+                ..Default::default()
+            }),
+            Some(IntelTdxReferenceValues {
+                stage0: Some(mock_binary_ref_value()),
+                ..Default::default()
+            }),
+        );
+
+        inject_c2sp_policy(&mut policy, TEST_C2SP_POLICY).expect("failed to inject c2sp policy");
+
+        let expected = cbt_root_layer_policy(
+            Some(AmdSevReferenceValues {
+                stage0: Some(skipped_binary_ref_value()),
+                ..Default::default()
+            }),
+            Some(IntelTdxReferenceValues {
+                stage0: Some(expected_c2sp_binary_ref_value(TEST_C2SP_POLICY)),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(policy, expected);
+    }
+
+    #[test]
+    fn test_inject_c2sp_policy_cbt_amd_stage0_tdx_default() {
+        use oak_proto_rust::oak::attestation::v1::{
+            AmdSevReferenceValues, IntelTdxReferenceValues,
+        };
+
+        let mut policy = cbt_root_layer_policy(
+            Some(AmdSevReferenceValues {
+                stage0: Some(mock_binary_ref_value()),
+                ..Default::default()
+            }),
+            Some(IntelTdxReferenceValues::default()),
+        );
+
+        inject_c2sp_policy(&mut policy, TEST_C2SP_POLICY).expect("failed to inject c2sp policy");
+
+        let expected = cbt_root_layer_policy(
+            Some(AmdSevReferenceValues {
+                stage0: Some(expected_c2sp_binary_ref_value(TEST_C2SP_POLICY)),
+                ..Default::default()
+            }),
+            Some(IntelTdxReferenceValues::default()),
+        );
+        assert_eq!(policy, expected);
+    }
+
+    #[test]
+    fn test_inject_c2sp_policy_cbt_amd_stage0_tdx_skipped() {
+        use oak_proto_rust::oak::attestation::v1::{
+            AmdSevReferenceValues, IntelTdxReferenceValues,
+        };
+
+        let mut policy = cbt_root_layer_policy(
+            Some(AmdSevReferenceValues {
+                stage0: Some(mock_binary_ref_value()),
+                ..Default::default()
+            }),
+            Some(IntelTdxReferenceValues {
+                stage0: Some(skipped_binary_ref_value()),
+                ..Default::default()
+            }),
+        );
+
+        inject_c2sp_policy(&mut policy, TEST_C2SP_POLICY).expect("failed to inject c2sp policy");
+
+        let expected = cbt_root_layer_policy(
+            Some(AmdSevReferenceValues {
+                stage0: Some(expected_c2sp_binary_ref_value(TEST_C2SP_POLICY)),
+                ..Default::default()
+            }),
+            Some(IntelTdxReferenceValues {
+                stage0: Some(skipped_binary_ref_value()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(policy, expected);
     }
 }

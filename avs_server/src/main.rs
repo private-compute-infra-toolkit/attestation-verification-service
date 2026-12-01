@@ -49,6 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     info!("AVS: use_self_signed_cert: {}", config.use_self_signed_cert);
+    info!("AVS: enable_cbt_intel_tdx: {}", config.enable_cbt_intel_tdx);
 
     info!("AVS: Initializing OakObserver at {}", config.otlp_endpoint);
     let _observer =
@@ -99,6 +100,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let policies_config = avs_server_lib::policies::PoliciesConfig {
         include_development_policy: config.include_development_policy,
         enable_c2sp_tlog: config.enable_c2sp_tlog,
+        enable_cbt_intel_tdx: config.enable_cbt_intel_tdx,
     };
     let attestation_verification_service = AttestationVerificationService::new_with_options(
         tca_client,

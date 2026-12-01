@@ -15,8 +15,9 @@ group tf all tf-ed25519 tf-mldsa44
 # https://witness.cloudflare.com
 #
 witness cloudflare-ed25519 witness.cloudflare.com+b224669d+BBnx4aFlABKxOimfcvPZy/XUdh3l0s+0NHnqU6a1DHcz https://witness.cloudflare.com
+witness cloudflare-ed25519-39c0e425 witness.cloudflare.com+39c0e425+BEeV0ACMpzLEfvGZ8QW61QHokIkWJvkjdbZZPHkqL0m1 https://witness.cloudflare.com
 
-group cloudflare any cloudflare-ed25519
+group cloudflare any cloudflare-ed25519 cloudflare-ed25519-39c0e425
 
 # Witnesses from third_party/google_tlog_witness/witnesses/geomys.txt
 #
@@ -44,6 +45,7 @@ group glasklar-g1-03 all glasklar-g1-03-ed25519
 
 group glasklar any glasklar-g1-01 glasklar-g1-02 glasklar-g1-03
 
-# Policy
+# Policy from third_party/google_tlog_witness/policies/paic/policy.txt
+# Any two of cloudflare, geomys and glasklar.
 group cloudflare-geomys-glasklar 2 cloudflare geomys glasklar
 quorum cloudflare-geomys-glasklar

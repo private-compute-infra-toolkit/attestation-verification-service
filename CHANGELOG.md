@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file. See [commit-and-tag-version](https://github.com/absolute-version/commit-and-tag-version) for commit guidelines.
 
+## 1.10.0 (2026-12-01)
+
+
+### Dependencies
+
+* **deps:** update Oak pin to f07cdb503
+* **deps:** Update policies (diff hash: abc47fd2)
+* **deps:** Update policies (diff hash: c164f4e7)
+* **deps:** Update policies (diff hash: dca0956e)
+* **deps:** Update tlog policies (diff hash: f4c87fa6)
+
+
+### Features
+
+* **csr:** gate CBT Intel TDX behind enable_cbt_intel_tdx config
+* **csr:** support Intel TDX in CbTransparentReferenceValues
+* **policies:** add platform_release_test policy
+* **policies:** enforce strict layer 2 for Private Agency prod
+* **policies:** inject C2SP and PES config into CBT Intel TDX stage 0
+
 ## 1.9.0 (2026-11-23)
 
 

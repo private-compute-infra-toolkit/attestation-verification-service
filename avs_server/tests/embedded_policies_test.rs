@@ -19,13 +19,65 @@ use avs_server_lib::{
     layer2_shadow::{self, compute_candidate_id, Layer2ShadowContext},
     policies::{get_policy_with_config, list_policy_names, PoliciesConfig},
 };
-use oak_proto_rust::oak::attestation::v1::reference_values;
+use oak_proto_rust::oak::attestation::v1::{
+    binary_reference_value, kernel_binary_reference_value, mpm_reference_value, reference_values,
+    tcb_version_reference_value, tdx_tcb_svn_reference_value, AmdSevReferenceValues,
+    IntelTdxReferenceValues, RootLayerReferenceValues, TcbVersion, TdxTcbSvn, TeePlatform,
+};
 
 /// Policies that enforce strict one-to-one layer-2 matching. All other policies
 /// use permissive matching (and may evaluate a strict candidate in shadow
 /// mode).
 const STRICT_LAYER2_POLICIES: &[&str] =
-    &["prober", "pa-2481dfc23b-nonprod", "pa-eba5b05bf8-nonprod"];
+    &["prober", "pa-2481dfc23b", "pa-2481dfc23b-nonprod", "pa-eba5b05bf8", "pa-eba5b05bf8-nonprod"];
+
+/// Policies that skip layer 2 on purpose with the singular `binary_mpm` skip,
+/// which AVS expands to one entry per package, so that any workload passes.
+const LAYER2_SKIP_POLICIES: &[&str] = &["platform_release_test"];
+
+fn configured_root_platforms(
+    name: &str,
+    root: &RootLayerReferenceValues,
+    allow_insecure: bool,
+) -> Vec<TeePlatform> {
+    let mut configured = Vec::new();
+    let amd_configured = root
+        .amd_sev
+        .as_ref()
+        .and_then(|p| p.stage0.as_ref())
+        .and_then(|s| s.r#type.as_ref())
+        .is_some();
+    if amd_configured {
+        configured.push(TeePlatform::AmdSevSnp);
+    } else {
+        assert!(
+            root.amd_sev.as_ref().is_none_or(|a| *a == AmdSevReferenceValues::default()),
+            "policy '{}' has partial unconfigured amd_sev block",
+            name
+        );
+    }
+
+    let tdx_configured = root
+        .intel_tdx
+        .as_ref()
+        .and_then(|p| p.stage0.as_ref())
+        .and_then(|s| s.r#type.as_ref())
+        .is_some();
+    if tdx_configured {
+        configured.push(TeePlatform::IntelTdx);
+    } else {
+        assert!(
+            root.intel_tdx.as_ref().is_none_or(|t| *t == IntelTdxReferenceValues::default()),
+            "policy '{}' has partial unconfigured intel_tdx block",
+            name
+        );
+    }
+
+    if allow_insecure && root.insecure.is_some() {
+        configured.push(TeePlatform::None);
+    }
+    configured
+}
 
 #[test]
 #[allow(deprecated)]
@@ -33,7 +85,7 @@ fn test_all_embedded_policies_f5_requirements() {
     let policy_names = list_policy_names();
     assert!(!policy_names.is_empty(), "Embedded policy registry must not be empty");
 
-    let config = PoliciesConfig { include_development_policy: true, enable_c2sp_tlog: false };
+    let config = PoliciesConfig { include_development_policy: true, ..Default::default() };
 
     for name in &policy_names {
         // 1. Every embedded policy loads (get_policy_with_config) and
@@ -54,23 +106,165 @@ fn test_all_embedded_policies_f5_requirements() {
             .unwrap_or("test_role");
 
         let shadow_candidate = policy.shadow.as_ref().and_then(|s| s.layer2.as_ref());
-        let verifier_res = create_verifier(
-            oak_rv,
-            None,
-            Layer2Options {
-                shadow_layer2: shadow_candidate,
-                enforce_strict_layer2: policy.enforce_strict_layer2,
-                policy_name: name,
-                operator_role,
-                shadow_context: Layer2ShadowContext::default(),
-            },
-        );
+        let layer2_options = Layer2Options {
+            shadow_layer2: shadow_candidate,
+            enforce_strict_layer2: policy.enforce_strict_layer2,
+            policy_name: name,
+            operator_role,
+            shadow_context: Layer2ShadowContext::default(),
+        };
+        let (is_cbt, platforms) = match &oak_rv.r#type {
+            Some(reference_values::Type::Cbt(cbt)) => {
+                let root = cbt
+                    .root_layer
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("CBT policy '{}' missing root_layer", name));
+                (true, configured_root_platforms(name, root, false))
+            }
+            Some(reference_values::Type::OakContainers(oc)) => {
+                let root = oc.root_layer.as_ref().unwrap_or_else(|| {
+                    panic!("OakContainers policy '{}' missing root_layer", name)
+                });
+                (false, configured_root_platforms(name, root, true))
+            }
+            _ => panic!("policy '{}' has unexpected oak_reference_values type", name),
+        };
         assert!(
-            verifier_res.is_ok(),
-            "create_verifier failed for policy '{}': {:?}",
-            name,
-            verifier_res.err()
+            !platforms.is_empty(),
+            "policy '{}' must configure at least one root platform",
+            name
         );
+
+        for enable_cbt_intel_tdx in [false, true] {
+            assert!(
+                create_verifier(oak_rv, None, layer2_options.clone(), enable_cbt_intel_tdx)
+                    .is_err(),
+                "create_verifier must fail when tee_platform is None for policy '{}' \
+                 (enable_cbt_intel_tdx={})",
+                name,
+                enable_cbt_intel_tdx
+            );
+        }
+
+        // With CBT Intel TDX disabled, CBT policies reject Intel TDX before
+        // inspecting policy reference value fields.
+        if is_cbt {
+            let disabled_tdx_err =
+                create_verifier(oak_rv, Some(TeePlatform::IntelTdx), layer2_options.clone(), false)
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!(
+                    "create_verifier must reject Intel TDX when disabled for CBT policy '{}'",
+                    name
+                )
+                    });
+            assert!(
+                disabled_tdx_err
+                    .to_string()
+                    .contains("Intel TDX CBT attestation verification is disabled"),
+                "unexpected disabled Intel TDX error for policy '{}': {:?}",
+                name,
+                disabled_tdx_err
+            );
+        }
+
+        for enable_cbt_intel_tdx in [false, true] {
+            if is_cbt {
+                for unsupported in [TeePlatform::Unspecified, TeePlatform::None] {
+                    assert!(
+                        create_verifier(
+                            oak_rv,
+                            Some(unsupported),
+                            layer2_options.clone(),
+                            enable_cbt_intel_tdx,
+                        )
+                        .is_err(),
+                        "CBT policy '{}' must reject unsupported platform {:?} \
+                         (enable_cbt_intel_tdx={})",
+                        name,
+                        unsupported,
+                        enable_cbt_intel_tdx
+                    );
+                }
+                for candidate in [TeePlatform::AmdSevSnp, TeePlatform::IntelTdx] {
+                    if !platforms.contains(&candidate) {
+                        assert!(
+                            create_verifier(
+                                oak_rv,
+                                Some(candidate),
+                                layer2_options.clone(),
+                                enable_cbt_intel_tdx,
+                            )
+                            .is_err(),
+                            "policy '{}' must reject unconfigured platform {:?} \
+                             (enable_cbt_intel_tdx={})",
+                            name,
+                            candidate,
+                            enable_cbt_intel_tdx
+                        );
+                    }
+                }
+            } else {
+                assert!(
+                    create_verifier(
+                        oak_rv,
+                        Some(TeePlatform::Unspecified),
+                        layer2_options.clone(),
+                        enable_cbt_intel_tdx,
+                    )
+                    .is_err(),
+                    "OakContainers policy '{}' must reject unsupported platform {:?} \
+                     (enable_cbt_intel_tdx={})",
+                    name,
+                    TeePlatform::Unspecified,
+                    enable_cbt_intel_tdx
+                );
+                for candidate in [TeePlatform::AmdSevSnp, TeePlatform::IntelTdx, TeePlatform::None]
+                {
+                    if !platforms.contains(&candidate) {
+                        assert!(
+                            create_verifier(
+                                oak_rv,
+                                Some(candidate),
+                                layer2_options.clone(),
+                                enable_cbt_intel_tdx,
+                            )
+                            .is_err(),
+                            "policy '{}' must reject unconfigured platform {:?} \
+                             (enable_cbt_intel_tdx={})",
+                            name,
+                            candidate,
+                            enable_cbt_intel_tdx
+                        );
+                    }
+                }
+            }
+        }
+
+        for platform in &platforms {
+            let verifier_enabled =
+                create_verifier(oak_rv, Some(*platform), layer2_options.clone(), true);
+            assert!(
+                verifier_enabled.is_ok(),
+                "create_verifier failed for policy '{}' on platform {:?} when enabled: {:?}",
+                name,
+                platform,
+                verifier_enabled.err()
+            );
+
+            if !is_cbt || *platform != TeePlatform::IntelTdx {
+                let verifier_disabled =
+                    create_verifier(oak_rv, Some(*platform), layer2_options.clone(), false);
+                assert!(
+                    verifier_disabled.is_ok(),
+                    "create_verifier failed for policy '{}' on platform {:?} \
+                     when CBT Intel TDX disabled: {:?}",
+                    name,
+                    platform,
+                    verifier_disabled.err()
+                );
+            }
+        }
 
         // 2. enforce_strict_layer2 is true exactly for the policies that have
         //    been moved to strict layer-2 matching.
@@ -83,28 +277,164 @@ fn test_all_embedded_policies_f5_requirements() {
             policy.enforce_strict_layer2
         );
 
-        // 3. Every non-"development" CBT policy has non-empty
-        //    layer2.binary_mpms
-        // and no deprecated layer2.binary_mpm
+        // 3. Every non-"development" CBT policy disallows debug mode and skip
+        // verification on configured platforms. Unless it is in
+        // LAYER2_SKIP_POLICIES, it also has non-empty layer2.binary_mpms and
+        // avoids deprecated layer2.binary_mpm.
         if name != "development"
             && let Some(reference_values::Type::Cbt(cbt)) = &oak_rv.r#type
         {
-            let layer2 = cbt
-                .layer2
+            let root = cbt
+                .root_layer
                 .as_ref()
-                .unwrap_or_else(|| panic!("CBT policy '{}' missing layer2", name));
+                .unwrap_or_else(|| panic!("CBT policy '{}' missing root_layer", name));
+            if platforms.contains(&TeePlatform::AmdSevSnp) {
+                let amd_sev = root
+                    .amd_sev
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("CBT policy '{}' missing amd_sev", name));
+                assert!(
+                    !amd_sev.allow_debug,
+                    "policy '{}' must not enable amd_sev.allow_debug",
+                    name
+                );
+                assert!(
+                    !matches!(
+                        amd_sev.stage0.as_ref().and_then(|s| s.r#type.as_ref()),
+                        Some(binary_reference_value::Type::Skip(_))
+                    ),
+                    "policy '{}' amd_sev.stage0 must not use SkipVerification",
+                    name
+                );
+                assert!(
+                    amd_sev.min_tcb_version.is_none(),
+                    "policy '{}' must not use deprecated amd_sev.min_tcb_version",
+                    name
+                );
+                let tcb_versions = [
+                    ("milan", &amd_sev.milan),
+                    ("genoa", &amd_sev.genoa),
+                    ("turin", &amd_sev.turin),
+                ];
+                for (model, tcb) in tcb_versions {
+                    assert!(
+                        !matches!(
+                            tcb.as_ref().and_then(|v| v.r#type.as_ref()),
+                            Some(tcb_version_reference_value::Type::Skip(_))
+                        ),
+                        "policy '{}' amd_sev.{} must not use SkipVerification",
+                        name,
+                        model
+                    );
+                    assert!(
+                        !matches!(
+                            tcb.as_ref().and_then(|v| v.r#type.as_ref()),
+                            Some(tcb_version_reference_value::Type::Minimum(min))
+                                if *min == TcbVersion::default()
+                        ),
+                        "policy '{}' amd_sev.{} must set a non-zero minimum TCB version",
+                        name,
+                        model
+                    );
+                }
+                assert!(
+                    tcb_versions
+                        .iter()
+                        .any(|(_, tcb)| tcb.as_ref().and_then(|v| v.r#type.as_ref()).is_some()),
+                    "policy '{}' must configure at least one AMD SEV-SNP TCB version",
+                    name
+                );
 
+                let kernel_layer = cbt
+                    .kernel_layer
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("CBT policy '{}' missing kernel_layer", name));
+                assert!(
+                    !matches!(
+                        kernel_layer.kernel.as_ref().and_then(|k| k.r#type.as_ref()),
+                        Some(kernel_binary_reference_value::Type::Skip(_))
+                    ),
+                    "policy '{}' kernel_layer.kernel must not use SkipVerification",
+                    name
+                );
+                assert!(
+                    !matches!(
+                        kernel_layer.init_ram_fs.as_ref().and_then(|i| i.r#type.as_ref()),
+                        Some(binary_reference_value::Type::Skip(_))
+                    ),
+                    "policy '{}' kernel_layer.init_ram_fs must not use SkipVerification",
+                    name
+                );
+            }
+            if platforms.contains(&TeePlatform::IntelTdx) {
+                let intel_tdx = root
+                    .intel_tdx
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("CBT policy '{}' missing intel_tdx", name));
+                assert!(
+                    !intel_tdx.allow_debug,
+                    "policy '{}' must not enable intel_tdx.allow_debug",
+                    name
+                );
+                assert!(
+                    !matches!(
+                        intel_tdx.stage0.as_ref().and_then(|s| s.r#type.as_ref()),
+                        Some(binary_reference_value::Type::Skip(_))
+                    ),
+                    "policy '{}' intel_tdx.stage0 must not use SkipVerification",
+                    name
+                );
+                assert!(
+                    matches!(
+                        intel_tdx.tee_tcb_svn.as_ref().and_then(|s| s.r#type.as_ref()),
+                        Some(tdx_tcb_svn_reference_value::Type::Minimum(min))
+                            if *min != TdxTcbSvn::default()
+                    ),
+                    "policy '{}' intel_tdx.tee_tcb_svn must set a non-zero minimum TCB SVN",
+                    name
+                );
+            }
+
+            let layer1 = cbt
+                .layer1
+                .as_ref()
+                .unwrap_or_else(|| panic!("CBT policy '{}' missing layer1", name));
             assert!(
-                !layer2.binary_mpms.is_empty(),
-                "policy '{}' layer2.binary_mpms must be non-empty",
+                !matches!(
+                    layer1.runtime_agent_binary.as_ref().and_then(|b| b.r#type.as_ref()),
+                    Some(binary_reference_value::Type::Skip(_))
+                ),
+                "policy '{}' layer1.runtime_agent_binary must not use SkipVerification",
                 name
             );
 
-            assert!(
-                layer2.binary_mpm.is_none(),
-                "policy '{}' must not use deprecated binary_mpm",
-                name
-            );
+            if !LAYER2_SKIP_POLICIES.contains(&name.as_str()) {
+                let layer2 = cbt
+                    .layer2
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("CBT policy '{}' missing layer2", name));
+
+                assert!(
+                    !layer2.binary_mpms.is_empty(),
+                    "policy '{}' layer2.binary_mpms must be non-empty",
+                    name
+                );
+
+                assert!(
+                    layer2.binary_mpm.is_none(),
+                    "policy '{}' must not use deprecated binary_mpm",
+                    name
+                );
+
+                for (idx, mpm) in layer2.binary_mpms.iter().enumerate() {
+                    assert!(
+                        !matches!(mpm.r#type.as_ref(), Some(mpm_reference_value::Type::Skip(_))),
+                        "policy '{}' layer2.binary_mpms[{}] must not use SkipVerification",
+                        name,
+                        idx
+                    );
+                }
+            }
         }
 
         // 4. If shadow.layer2 is set it has >=1 slot and candidate_id is stable
