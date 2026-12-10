@@ -25,11 +25,19 @@ use oak_proto_rust::oak::attestation::v1::{
     IntelTdxReferenceValues, RootLayerReferenceValues, TcbVersion, TdxTcbSvn, TeePlatform,
 };
 
-/// Policies that enforce strict one-to-one layer-2 matching. All other policies
-/// use permissive matching (and may evaluate a strict candidate in shadow
-/// mode).
-const STRICT_LAYER2_POLICIES: &[&str] =
-    &["prober", "pa-2481dfc23b", "pa-2481dfc23b-nonprod", "pa-eba5b05bf8", "pa-eba5b05bf8-nonprod"];
+/// Policies that still use permissive layer-2 matching (and may evaluate a
+/// strict candidate in shadow mode). Every other policy must enforce strict
+/// one-to-one layer-2 matching. New policies must start with strict matching:
+/// do not add entries to this list, only remove them as policies move to
+/// strict matching (b/548441898).
+const PERMISSIVE_LAYER2_POLICIES: &[&str] = &[
+    "encrypted_zone",
+    "pa-3b327f803b",
+    "pa-bfee2c4a65",
+    "pa-bfee2c4a65-nonprod",
+    "pa-frontend-nonprod",
+    "prober_ez",
+];
 
 /// Policies that skip layer 2 on purpose with the singular `binary_mpm` skip,
 /// which AVS expands to one entry per package, so that any workload passes.
@@ -266,13 +274,14 @@ fn test_all_embedded_policies_f5_requirements() {
             }
         }
 
-        // 2. enforce_strict_layer2 is true exactly for the policies that have
-        //    been moved to strict layer-2 matching.
+        // 2. enforce_strict_layer2 is true for every policy except the legacy
+        //    PERMISSIVE_LAYER2_POLICIES.
         assert_eq!(
             policy.enforce_strict_layer2,
-            STRICT_LAYER2_POLICIES.contains(&name.as_str()),
-            "policy '{}' has unexpected enforce_strict_layer2 = {}; update \
-             STRICT_LAYER2_POLICIES when enabling strict layer-2 matching",
+            !PERMISSIVE_LAYER2_POLICIES.contains(&name.as_str()),
+            "policy '{}' has unexpected enforce_strict_layer2 = {}; new policies must \
+             enforce strict layer-2 matching, and policies moved to strict matching \
+             must be removed from PERMISSIVE_LAYER2_POLICIES",
             name,
             policy.enforce_strict_layer2
         );

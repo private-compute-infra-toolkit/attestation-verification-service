@@ -79,6 +79,13 @@ oak_reference_values {
               claims {
                 type: "https://github.com/project-oak/oak/blob/main/docs/tr/claim/10271.md"
               }
+              claims {
+                type: "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/publisher.md"
+                annotations {
+                  key: "publisher_id"
+                  value: "pcit-release-bot@google.com"
+                }
+              }
             }
             tlog {
               any {
@@ -144,6 +151,13 @@ oak_reference_values {
             }
           }
           required_claims {
+            claims {
+              type: "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/publisher.md"
+              annotations {
+                key: "publisher_id"
+                value: "pcit-release-bot@google.com"
+              }
+            }
           }
           tlog {
             any {
@@ -195,6 +209,13 @@ oak_reference_values {
             }
           }
           required_claims {
+            claims {
+              type: "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/publisher.md"
+              annotations {
+                key: "publisher_id"
+                value: "pcit-release-bot@google.com"
+              }
+            }
           }
           tlog {
             any {
@@ -260,6 +281,13 @@ oak_reference_values {
             }
           }
           required_claims {
+            claims {
+              type: "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/publisher.md"
+              annotations {
+                key: "publisher_id"
+                value: "pcit-release-bot@google.com"
+              }
+            }
           }
           tlog {
             any {
@@ -304,6 +332,11 @@ oak_reference_values {
               type: KEY_TYPE_ECDSA_P256_SHA256
               key_id: 5
               raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004\351*T\221b),\261\300\211\310x%\337\374Y\376M\021T\271\350c9\203\024\271\352\265\347Gl_\010g$)\016\311\007\325)H\221\320\214\324\303\242\013c~\027\\[\327\230\2630\\B\367\275m"
+            }
+            keys {
+              type: KEY_TYPE_ECDSA_P256_SHA256
+              key_id: 6
+              raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004`\210j\331sJ\177\351\247\023\301:\014\004.\017\312\334\375\243\220\026\"\t\362p}>d\342\003Tb.\010\356;D\000NZwv\037-\035}\350\036\361\034\366\036\361\210\tb\263\007WM\261\225\351"
             }
           }
           required_claims {
@@ -360,13 +393,26 @@ oak_reference_values {
               key_id: 5
               raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004\270\272\235\207\304\224\263\231\"\034(6\320P\265\340\034\030\"=\313\342\215\2749`\235Z8|\327,\253\025\333\370\021\263\004\233\210\231c\217\0251\034J\247\326\367\315\022\202\372\366\013\371\235\333\024W\261\r"
             }
+            keys {
+              type: KEY_TYPE_ECDSA_P256_SHA256
+              key_id: 6
+              raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004s\364\037\320Z\374P\"\347D#\276\342\351\332\265\342\257\000\002g\350\025\246\020\022\023\2745\232\342E\013Q\026\374\345ST\211MP\2171\267\236@\375J\371\261#\277\024\305\367\311\323\250R\304~\021H"
+            }
           }
           required_claims {
             claims {
               type: "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/publisher.md"
+              annotations {
+                key: "publisher_id"
+                value: "pcit-release-bot@google.com"
+              }
             }
             claims {
               type: "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/workload.md"
+              annotations {
+                key: "workload_id"
+                value: "encrypted-zone-node-enforcer"
+              }
             }
           }
           tlog {
@@ -407,13 +453,86 @@ oak_reference_values {
               key_id: 5
               raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004Uw\365\220N\004\356\352\332\331Y\366\263\230\2434\342\032\340\177\275\366\347\200(!\246\241Y\243\235|o\023\267\300\004b\224\016\313(Q\010?\347\251\231b\303\2067\021\004\261\356\215:m%\233\223NI"
             }
+            keys {
+              type: KEY_TYPE_ECDSA_P256_SHA256
+              key_id: 6
+              raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004\320\321>^\340\036\260\375\311\333\306)C\351\235\207J\234&Ej\010X\204\370.\256\"\343\270\017+d\370\332\211\352\373R\266\252\325`b\002Z\336\250\350\\\244\0266\\y\261\366G\352\250\314B\022*"
+            }
           }
           required_claims {
             claims {
               type: "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/publisher.md"
+              annotations {
+                key: "publisher_id"
+                value: "pcit-release-bot@google.com"
+              }
             }
             claims {
               type: "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/workload.md"
+              annotations {
+                key: "workload_id"
+                value: "encrypted-zone-ratified-isolates-crypto_oracle"
+              }
+            }
+          }
+          tlog {
+            any {
+            }
+            c2sp {
+            }
+            pes {
+            }
+          }
+        }
+      }
+      binary_mpms {
+        endorsement {
+          endorser {
+            keys {
+              type: KEY_TYPE_ECDSA_P256_SHA256
+              key_id: 1
+              raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004\330V\360\370w\240U\204\227R\271I\344I\326R\337k)\000c\'Y\232\203\250\320\257\"\013\220\344D\347@\325\3121\346\263\273o\252\253\347t\350L\214\310+\264\367\233\277\307l\3441{\307\356\335\221"
+            }
+            keys {
+              type: KEY_TYPE_ECDSA_P256_SHA256
+              key_id: 2
+              raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004\023<Rr\212\316\265\327Q\352 Td\034\347\247\232\002\355\\I\314\221\321\354\251\343\237=B\316\3562\331\200v\031SwTEN\352\314\007\371\365\3371\372\223)\234\227\324nv\323\212X\224\005\226\353"
+            }
+            keys {
+              type: KEY_TYPE_ECDSA_P256_SHA256
+              key_id: 3
+              raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004\337\261#\316\311\245`-\2121\000;Q\277L\'5\363[d4\330\372eg\276X\317z\346g\217\300`~1\314z\231\037\034f\323i\244v\336\303\356\220\254B\255;g+\023\216J\236\201\360\314\314"
+            }
+            keys {
+              type: KEY_TYPE_ECDSA_P256_SHA256
+              key_id: 4
+              raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004\273\210U\231\024\272\272\356\230a\035\305\243\304${\027\317\306AV \253\274\'2k\2551\353\335UK\2263\'+p=\236Dr\350\204e\223i \220\372t\000\265x\361\021\246\214\027\204\361\362\2437"
+            }
+            keys {
+              type: KEY_TYPE_ECDSA_P256_SHA256
+              key_id: 5
+              raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004Uw\365\220N\004\356\352\332\331Y\366\263\230\2434\342\032\340\177\275\366\347\200(!\246\241Y\243\235|o\023\267\300\004b\224\016\313(Q\010?\347\251\231b\303\2067\021\004\261\356\215:m%\233\223NI"
+            }
+            keys {
+              type: KEY_TYPE_ECDSA_P256_SHA256
+              key_id: 6
+              raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004\320\321>^\340\036\260\375\311\333\306)C\351\235\207J\234&Ej\010X\204\370.\256\"\343\270\017+d\370\332\211\352\373R\266\252\325`b\002Z\336\250\350\\\244\0266\\y\261\366G\352\250\314B\022*"
+            }
+          }
+          required_claims {
+            claims {
+              type: "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/publisher.md"
+              annotations {
+                key: "publisher_id"
+                value: "pcit-release-bot@google.com"
+              }
+            }
+            claims {
+              type: "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/workload.md"
+              annotations {
+                key: "workload_id"
+                value: "encrypted-zone-ratified-isolates-setup_isolate"
+              }
             }
           }
           tlog {
@@ -468,6 +587,10 @@ oak_reference_values {
           required_claims {
             claims {
               type: "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/publisher.md"
+              annotations {
+                key: "publisher_id"
+                value: "pcit-release-bot@google.com"
+              }
             }
           }
           tlog {
@@ -513,6 +636,11 @@ shadow {
             type: KEY_TYPE_ECDSA_P256_SHA256
             key_id: 5
             raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004\351*T\221b),\261\300\211\310x%\337\374Y\376M\021T\271\350c9\203\024\271\352\265\347Gl_\010g$)\016\311\007\325)H\221\320\214\324\303\242\013c~\027\\[\327\230\2630\\B\367\275m"
+          }
+          keys {
+            type: KEY_TYPE_ECDSA_P256_SHA256
+            key_id: 6
+            raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004`\210j\331sJ\177\351\247\023\301:\014\004.\017\312\334\375\243\220\026\"\t\362p}>d\342\003Tb.\010\356;D\000NZwv\037-\035}\350\036\361\034\366\036\361\210\tb\263\007WM\261\225\351"
           }
         }
         required_claims {
@@ -569,6 +697,11 @@ shadow {
             key_id: 5
             raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004\270\272\235\207\304\224\263\231\"\034(6\320P\265\340\034\030\"=\313\342\215\2749`\235Z8|\327,\253\025\333\370\021\263\004\233\210\231c\217\0251\034J\247\326\367\315\022\202\372\366\013\371\235\333\024W\261\r"
           }
+          keys {
+            type: KEY_TYPE_ECDSA_P256_SHA256
+            key_id: 6
+            raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004s\364\037\320Z\374P\"\347D#\276\342\351\332\265\342\257\000\002g\350\025\246\020\022\023\2745\232\342E\013Q\026\374\345ST\211MP\2171\267\236@\375J\371\261#\277\024\305\367\311\323\250R\304~\021H"
+          }
         }
         required_claims {
           claims {
@@ -624,6 +757,11 @@ shadow {
             key_id: 5
             raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004Uw\365\220N\004\356\352\332\331Y\366\263\230\2434\342\032\340\177\275\366\347\200(!\246\241Y\243\235|o\023\267\300\004b\224\016\313(Q\010?\347\251\231b\303\2067\021\004\261\356\215:m%\233\223NI"
           }
+          keys {
+            type: KEY_TYPE_ECDSA_P256_SHA256
+            key_id: 6
+            raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004\320\321>^\340\036\260\375\311\333\306)C\351\235\207J\234&Ej\010X\204\370.\256\"\343\270\017+d\370\332\211\352\373R\266\252\325`b\002Z\336\250\350\\\244\0266\\y\261\366G\352\250\314B\022*"
+          }
         }
         required_claims {
           claims {
@@ -678,6 +816,11 @@ shadow {
             type: KEY_TYPE_ECDSA_P256_SHA256
             key_id: 5
             raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004Uw\365\220N\004\356\352\332\331Y\366\263\230\2434\342\032\340\177\275\366\347\200(!\246\241Y\243\235|o\023\267\300\004b\224\016\313(Q\010?\347\251\231b\303\2067\021\004\261\356\215:m%\233\223NI"
+          }
+          keys {
+            type: KEY_TYPE_ECDSA_P256_SHA256
+            key_id: 6
+            raw: "0Y0\023\006\007*\206H\316=\002\001\006\010*\206H\316=\003\001\007\003B\000\004\320\321>^\340\036\260\375\311\333\306)C\351\235\207J\234&Ej\010X\204\370.\256\"\343\270\017+d\370\332\211\352\373R\266\252\325`b\002Z\336\250\350\\\244\0266\\y\261\366G\352\250\314B\022*"
           }
         }
         required_claims {

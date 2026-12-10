@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file. See [commit-and-tag-version](https://github.com/absolute-version/commit-and-tag-version) for commit guidelines.
 
+## 1.12.0 (2026-12-10)
+
+
+### Dependencies
+
+* **deps:** Update policies (diff hash: 502ad66d)
+* **deps:** Update policies (diff hash: c64cba41)
+* **deps:** Update policies (diff hash: e0ba99f9)
+
+
+### Features
+
+* **policies:** enforce strict layer 2 for development
+* **policies:** enforce strict layer 2 for platform_release_test
+* **policies:** require strict layer 2 for new policies
+
 ## 1.11.0 (2026-12-03)
 
 

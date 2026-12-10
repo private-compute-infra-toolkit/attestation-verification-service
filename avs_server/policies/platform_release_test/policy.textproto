@@ -23,6 +23,9 @@ publisher_domain: "untrusted.com"
 publisher_role: "none"
 workload_name: "unendorsed-platform-release-test"
 name: "platform_release_test"
+# Layer 2 uses the singular `binary_mpm` skip, which strict matching expands to
+# one entry per package, so any layer-2 evidence passes in strict mode too.
+enforce_strict_layer2: true
 operator_policy {
   rules {
     domain: "prod.google.com"
