@@ -21,23 +21,118 @@ use avs_server_lib::{
 };
 use oak_proto_rust::oak::attestation::v1::{
     binary_reference_value, kernel_binary_reference_value, mpm_reference_value, reference_values,
-    tcb_version_reference_value, tdx_tcb_svn_reference_value, AmdSevReferenceValues,
-    IntelTdxReferenceValues, RootLayerReferenceValues, TcbVersion, TdxTcbSvn, TeePlatform,
+    tcb_version_reference_value, tdx_tcb_svn_reference_value, AmdSevReferenceValues, Claim,
+    IntelTdxReferenceValues, MpmReferenceValue, RootLayerReferenceValues, TcbVersion, TdxTcbSvn,
+    TeePlatform,
 };
 
-/// Policies that still use permissive layer-2 matching (and may evaluate a
-/// strict candidate in shadow mode). Every other policy must enforce strict
-/// one-to-one layer-2 matching. New policies must start with strict matching:
-/// do not add entries to this list, only remove them as policies move to
-/// strict matching (b/548441898).
-const PERMISSIVE_LAYER2_POLICIES: &[&str] = &[
-    "encrypted_zone",
-    "pa-3b327f803b",
-    "pa-bfee2c4a65",
-    "pa-bfee2c4a65-nonprod",
-    "pa-frontend-nonprod",
-    "prober_ez",
-];
+// Policies that still use permissive layer-2 matching while evaluating a strict
+// candidate in shadow mode. Every other CBT policy must enforce strict
+// one-to-one matching; never add entries here, only remove them on promotion.
+const PERMISSIVE_LAYER2_POLICIES: &[&str] = &["pa-3b327f803b"];
+
+const PES_PUBLISHER_CLAIM: &str = "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/publisher.md";
+const PES_WORKLOAD_CLAIM: &str = "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/workload.md";
+const PES_ARTIFACT_CLAIM: &str = "https://github.com/private-compute-infra-toolkit/public-endorsement-service/blob/main/docs/claims/artifact.md";
+const PCIT_RELEASE_PUBLISHER: &str = "pcit-release-bot@google.com";
+
+// Checks that every layer-2 slot in a strict policy pins a publisher and avoids
+// wildcard workload or artifact claims, allowing at most one legacy PCIT slot
+// without an artifact pin for the shared CTI-VM envelope.
+fn validate_strict_layer2_claims(
+    name: &str,
+    binary_mpms: &[MpmReferenceValue],
+) -> Result<(), String> {
+    let mut unpinned_target_slots = 0usize;
+
+    for (idx, mpm) in binary_mpms.iter().enumerate() {
+        let (publisher_id, claims): (&str, &[Claim]) = match mpm.r#type.as_ref() {
+            Some(mpm_reference_value::Type::Endorsement(endorsement)) => {
+                let claims = endorsement
+                    .required_claims
+                    .as_ref()
+                    .map(|rc| rc.claims.as_slice())
+                    .unwrap_or(&[]);
+                let publisher = claims
+                    .iter()
+                    .find(|c| c.r#type == PES_PUBLISHER_CLAIM)
+                    .and_then(|c| c.annotations.get("publisher_id"))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                (publisher, claims)
+            }
+            Some(mpm_reference_value::Type::PesEndorsement(pes)) => {
+                let claims = pes
+                    .additional_required_claims
+                    .as_ref()
+                    .map(|rc| rc.claims.as_slice())
+                    .unwrap_or(&[]);
+                (pes.publisher_id.as_str(), claims)
+            }
+            other => {
+                return Err(format!(
+                    "strict policy '{}' layer2.binary_mpms[{}] must use endorsement verification, \
+                     got {:?}",
+                    name, idx, other
+                ));
+            }
+        };
+
+        if publisher_id.is_empty() {
+            return Err(format!(
+                "strict policy '{}' layer2.binary_mpms[{}] must pin a non-empty publisher_id",
+                name, idx
+            ));
+        }
+
+        let mut has_workload_pin = false;
+        let mut has_artifact_pin = false;
+        for claim in claims {
+            if claim.r#type == PES_WORKLOAD_CLAIM {
+                let workload_id =
+                    claim.annotations.get("workload_id").map(String::as_str).unwrap_or("");
+                if workload_id.is_empty() {
+                    return Err(format!(
+                        "strict policy '{}' layer2.binary_mpms[{}] has an empty workload_id claim",
+                        name, idx
+                    ));
+                }
+                has_workload_pin = true;
+            } else if claim.r#type == PES_ARTIFACT_CLAIM {
+                let artifact_id =
+                    claim.annotations.get("artifact_id").map(String::as_str).unwrap_or("");
+                if artifact_id.is_empty() {
+                    return Err(format!(
+                        "strict policy '{}' layer2.binary_mpms[{}] has an empty artifact_id claim",
+                        name, idx
+                    ));
+                }
+                has_artifact_pin = true;
+            }
+        }
+
+        if !has_workload_pin && !has_artifact_pin {
+            if publisher_id != PCIT_RELEASE_PUBLISHER {
+                return Err(format!(
+                    "strict policy '{}' layer2.binary_mpms[{}] omits workload_id and artifact_id \
+                     with non-PCIT publisher '{}'",
+                    name, idx, publisher_id
+                ));
+            }
+            unpinned_target_slots += 1;
+        }
+    }
+
+    if unpinned_target_slots > 1 {
+        return Err(format!(
+            "strict policy '{}' has {} layer-2 slots without workload_id or artifact_id (at most \
+             1 legacy CTI-VM slot is allowed)",
+            name, unpinned_target_slots
+        ));
+    }
+
+    Ok(())
+}
 
 /// Policies that skip layer 2 on purpose with the singular `binary_mpm` skip,
 /// which AVS expands to one entry per package, so that any workload passes.
@@ -274,17 +369,26 @@ fn test_all_embedded_policies_f5_requirements() {
             }
         }
 
-        // 2. enforce_strict_layer2 is true for every policy except the legacy
-        //    PERMISSIVE_LAYER2_POLICIES.
-        assert_eq!(
-            policy.enforce_strict_layer2,
-            !PERMISSIVE_LAYER2_POLICIES.contains(&name.as_str()),
-            "policy '{}' has unexpected enforce_strict_layer2 = {}; new policies must \
-             enforce strict layer-2 matching, and policies moved to strict matching \
-             must be removed from PERMISSIVE_LAYER2_POLICIES",
-            name,
-            policy.enforce_strict_layer2
-        );
+        // 2. For CBT policies, enforce_strict_layer2 is true for every policy
+        //    except the legacy PERMISSIVE_LAYER2_POLICIES.
+        if is_cbt {
+            assert_eq!(
+                policy.enforce_strict_layer2,
+                !PERMISSIVE_LAYER2_POLICIES.contains(&name.as_str()),
+                "policy '{}' has unexpected enforce_strict_layer2 = {}; new policies must \
+                 enforce strict layer-2 matching, and policies moved to strict matching \
+                 must be removed from PERMISSIVE_LAYER2_POLICIES",
+                name,
+                policy.enforce_strict_layer2
+            );
+            if policy.enforce_strict_layer2 {
+                assert!(
+                    policy.shadow.is_none(),
+                    "strict policy '{}' must not retain shadow layer-2 config",
+                    name
+                );
+            }
+        }
 
         // 3. Every non-"development" CBT policy disallows debug mode and skip
         // verification on configured platforms. Unless it is in
@@ -443,6 +547,11 @@ fn test_all_embedded_policies_f5_requirements() {
                         idx
                     );
                 }
+
+                if policy.enforce_strict_layer2 {
+                    validate_strict_layer2_claims(name, &layer2.binary_mpms)
+                        .unwrap_or_else(|e| panic!("{e}"));
+                }
             }
         }
 
@@ -462,4 +571,60 @@ fn test_all_embedded_policies_f5_requirements() {
             assert!(id1.chars().all(|c| c.is_ascii_hexdigit()), "candidate_id must be hexadecimal");
         }
     }
+}
+
+#[test]
+fn test_validate_strict_layer2_claims_rejects_unpinned_regressions() {
+    use oak_proto_rust::oak::attestation::v1::{ClaimReferenceValue, EndorsementReferenceValue};
+    use std::collections::BTreeMap;
+
+    let make_slot = |claims: Vec<(&str, Vec<(&str, &str)>)>| MpmReferenceValue {
+        r#type: Some(mpm_reference_value::Type::Endorsement(EndorsementReferenceValue {
+            required_claims: Some(ClaimReferenceValue {
+                claims: claims
+                    .into_iter()
+                    .map(|(claim_type, anns)| Claim {
+                        r#type: claim_type.to_string(),
+                        annotations: anns
+                            .into_iter()
+                            .map(|(k, v)| (k.to_string(), v.to_string()))
+                            .collect::<BTreeMap<_, _>>(),
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    };
+
+    // Valid pinned slot plus one legacy PCIT CTI-VM slot.
+    let valid = vec![
+        make_slot(vec![
+            (PES_PUBLISHER_CLAIM, vec![("publisher_id", PCIT_RELEASE_PUBLISHER)]),
+            (PES_WORKLOAD_CLAIM, vec![("workload_id", "my-workload")]),
+        ]),
+        make_slot(vec![(PES_PUBLISHER_CLAIM, vec![("publisher_id", PCIT_RELEASE_PUBLISHER)])]),
+    ];
+    assert!(validate_strict_layer2_claims("ok", &valid).is_ok());
+
+    // Rejects omitted publisher identity.
+    let empty_publisher = vec![make_slot(vec![
+        (PES_PUBLISHER_CLAIM, vec![]),
+        (PES_WORKLOAD_CLAIM, vec![("workload_id", "my-workload")]),
+    ])];
+    assert!(validate_strict_layer2_claims("no_pub", &empty_publisher).is_err());
+
+    // Rejects wildcard workload claim without an identifier.
+    let empty_workload = vec![make_slot(vec![
+        (PES_PUBLISHER_CLAIM, vec![("publisher_id", PCIT_RELEASE_PUBLISHER)]),
+        (PES_WORKLOAD_CLAIM, vec![]),
+    ])];
+    assert!(validate_strict_layer2_claims("empty_wl", &empty_workload).is_err());
+
+    // Rejects more than one slot without a workload or artifact pin.
+    let two_unpinned = vec![
+        make_slot(vec![(PES_PUBLISHER_CLAIM, vec![("publisher_id", PCIT_RELEASE_PUBLISHER)])]),
+        make_slot(vec![(PES_PUBLISHER_CLAIM, vec![("publisher_id", PCIT_RELEASE_PUBLISHER)])]),
+    ];
+    assert!(validate_strict_layer2_claims("two_unpinned", &two_unpinned).is_err());
 }

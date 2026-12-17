@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file. See [commit-and-tag-version](https://github.com/absolute-version/commit-and-tag-version) for commit guidelines.
 
+## 1.13.0 (2026-12-17)
+
+
+### Features
+
+* Add dev-pa-a98f59d036 to dev policy
+* **policies:** add Oak Containers dev policy
+* **policies:** add pa-0c3cd2fbe3 policy
+* **policies:** add pa-c7c1fb936d policies
+* **policies:** enforce strict layer 2 on clean policies
+* **policies:** enforce strict layer 2 on encrypted_zone
+
+
+### Dependencies
+
+* **deps:** Update policies (diff hash: 03c923d2)
+* **deps:** Update policies (diff hash: 4b7ad926)
+* **deps:** Update policies (diff hash: 77bd4d33)
+* **deps:** Update policies (diff hash: 993263fe)
+* **deps:** Update policies (diff hash: a6a58f1f)
+* **deps:** Update policies (diff hash: ba4b44ee)
+* **deps:** Update policies (diff hash: bdfb00ca)
+
 ## 1.12.0 (2026-12-10)
 
 

@@ -29,3 +29,16 @@ filegroup(
         ":policy_binarypb",
     ],
 )
+
+policy_binarypb(
+    name = "policy_labs_binarypb",
+    textproto = "policy-labs.textproto",
+)
+
+filegroup(
+    name = "policy_labs",
+    srcs = [
+        "policy-labs.textproto",
+        ":policy_labs_binarypb",
+    ],
+)

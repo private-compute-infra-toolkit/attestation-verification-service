@@ -73,6 +73,9 @@ pub fn get_policy_with_config(name: &str, config: &PoliciesConfig) -> anyhow::Re
     get_policy_with_config_and_c2sp_policy(name, config, c2sp::PROD_VERIFIER_POLICY)
 }
 
+/// Development policies gated by `PoliciesConfig::include_development_policy`.
+const DEVELOPMENT_POLICIES: &[&str] = &["development", "development_oak_containers"];
+
 /// Returns the `Policy` associated with the given policy name and
 /// configuration options, injecting `c2sp_policy` into every C2SP tlog
 /// reference value it contains.
@@ -81,7 +84,7 @@ pub fn get_policy_with_config_and_c2sp_policy(
     config: &PoliciesConfig,
     c2sp_policy: &str,
 ) -> anyhow::Result<Policy> {
-    if name == "development" && !config.include_development_policy {
+    if DEVELOPMENT_POLICIES.contains(&name) && !config.include_development_policy {
         anyhow::bail!("policy not supported: {}", name);
     }
 
@@ -211,6 +214,19 @@ mod tests {
     }
 
     #[test]
+    fn get_policy_pa_0c3cd2fbe3_returns_valid_policy() {
+        let policy = get_policy("pa-0c3cd2fbe3").expect("failed to get policy");
+        assert_eq!(policy.name, "pa-0c3cd2fbe3");
+        assert_eq!(policy.workload_name, "pa-3b327f803b");
+        assert!(policy.enforce_strict_layer2);
+        let op = policy.operator_policy.expect("missing operator_policy");
+        assert_eq!(op.rules.len(), 1);
+        assert_eq!(op.rules[0].domain, "prod.google.com");
+        assert_eq!(op.rules[0].role, "pa-3b327f803b");
+        assert!(policy.oak_reference_values.is_some());
+    }
+
+    #[test]
     fn get_policy_pa_45468cbcc9_returns_valid_policy() {
         let policy = get_policy("pa-45468cbcc9").expect("failed to get policy");
         assert_eq!(policy.name, "pa-45468cbcc9");
@@ -255,6 +271,32 @@ mod tests {
         assert_eq!(op.rules.len(), 1);
         assert_eq!(op.rules[0].domain, "prod.google.com");
         assert_eq!(op.rules[0].role, "pa-bfee2c4a65-nonprod");
+        assert!(policy.oak_reference_values.is_some());
+    }
+
+    #[test]
+    fn get_policy_pa_c7c1fb936d_returns_valid_policy() {
+        let policy = get_policy("pa-c7c1fb936d").expect("failed to get policy");
+        assert_eq!(policy.name, "pa-c7c1fb936d");
+        assert_eq!(policy.workload_name, "pa-c7c1fb936d");
+        assert!(policy.enforce_strict_layer2);
+        let op = policy.operator_policy.expect("missing operator_policy");
+        assert_eq!(op.rules.len(), 1);
+        assert_eq!(op.rules[0].domain, "prod.google.com");
+        assert_eq!(op.rules[0].role, "pa-frontend");
+        assert!(policy.oak_reference_values.is_some());
+    }
+
+    #[test]
+    fn get_policy_pa_c7c1fb936d_nonprod_returns_valid_policy() {
+        let policy = get_policy("pa-c7c1fb936d-nonprod").expect("failed to get policy");
+        assert_eq!(policy.name, "pa-c7c1fb936d-nonprod");
+        assert_eq!(policy.workload_name, "pa-c7c1fb936d-nonprod");
+        assert!(policy.enforce_strict_layer2);
+        let op = policy.operator_policy.expect("missing operator_policy");
+        assert_eq!(op.rules.len(), 1);
+        assert_eq!(op.rules[0].domain, "prod.google.com");
+        assert_eq!(op.rules[0].role, "pa-frontend-nonprod");
         assert!(policy.oak_reference_values.is_some());
     }
 
@@ -305,6 +347,40 @@ mod tests {
         assert_eq!(op.rules[0].domain, "prod.google.com");
         assert_eq!(op.rules[0].role, "dev");
         assert!(policy.oak_reference_values.is_some());
+    }
+
+    #[test]
+    fn get_policy_development_oak_containers_returns_error() {
+        let result = get_policy_with_config(
+            "development_oak_containers",
+            &PoliciesConfig { include_development_policy: false, ..Default::default() },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "policy not supported: development_oak_containers"
+        );
+    }
+
+    #[test]
+    fn get_policy_development_oak_containers_enabled() {
+        use oak_proto_rust::oak::attestation::v1::reference_values;
+
+        let policy = get_policy_with_config(
+            "development_oak_containers",
+            &PoliciesConfig { include_development_policy: true, ..Default::default() },
+        )
+        .expect("failed to get policy");
+        assert_eq!(policy.name, "development_oak_containers");
+        assert_eq!(policy.workload_name, "unendorsed-development");
+        let op = policy.operator_policy.expect("missing operator_policy");
+        assert_eq!(op.rules.len(), 1);
+        assert_eq!(op.rules[0].domain, "prod.google.com");
+        assert_eq!(op.rules[0].role, "dev");
+        assert!(matches!(
+            policy.oak_reference_values.and_then(|rv| rv.r#type),
+            Some(reference_values::Type::OakContainers(_))
+        ));
     }
 
     #[test]

@@ -52,6 +52,10 @@ operator_policy {
     domain: "prod.google.com"
     role: "dev-pa-45468cbcc9"
   }
+  rules {
+    domain: "prod.google.com"
+    role: "dev-pa-a98f59d036"
+  }
 }
 
 oak_reference_values {
